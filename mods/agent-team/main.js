@@ -1,36 +1,24 @@
 // @ts-check
-// Agent team: draw an orchestrator and its members on a BPMN-like canvas, give each a project
-// folder, press Start. `herdr-team launch` opens one tab per new agent in the shown space and
-// sends every agent its brief (role, folder, teammates' hc addresses). Agents can prefill this
-// canvas with `herdr-team draft plan.json`. Member types (shape, color, brief) come from
-// `herdr-team types`.
+// Agent team: a three-step wizard. 1 Mission: team name, mission, orchestrator. 2 Agents: steps
+// run top to bottom; agents in one step run in parallel; each needs a name, a type and a folder.
+// 3 Review & start: the flow as cards, each agent's brief, Start. `herdr-team launch` opens one
+// tab per new agent in the shown space and sends every agent its brief (role, folder,
+// teammates' hc addresses). Agents can prefill it with `herdr-team draft plan.json`. Agent
+// types (color, brief) come from `herdr-team types`.
 
-import { View, div, PathBuilder } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { agents, terminals, focused, exec, home, appHome, theme, run, checking, settings, readTextFile, pickFolder, notify } from "herdr";
 import * as fs from "fs/promises";
 
 const DEFAULT_ROOTS = ["~"];
+const PAGES = [["mission", "Mission"], ["agents", "Agents"], ["review", "Review & start"]];
 const CANVAS_KEY = "canvas.v2";
 const SLUG = /^[a-z][a-z0-9-]{0,23}$/;
 const slug = (s) => (s ?? "").trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
 const short = (p) => (p && p.startsWith(home()) ? "~" + p.slice(home().length) : p ?? "");
 const base = (p) => (p ?? "").replace(/\/+$/, "").split("/").pop() || p;
 
-// ---------- canvas geometry (layout px) ----------
-// Columns are steps (run one after another), rows (lanes) are folders.
-const LANE_X = 150;        // lanes start here; the orchestrator column is left of it
-const TRUNK_X = LANE_X - 16;
-const LEAD = 88;           // orchestrator: a start circle
-const TOP = 8, HEAD = 28, PAD = 12, DROPZONE = 44, LANE_GAP = 8, NODE_GAP = 18, COL_GAP = 52, ARROW = 7;
-const EDGE = 20;           // a drop this close to a node's right edge starts a new step after it
-const SIZES = { rect: [140, 62], pill: [140, 58], circle: [78, 78], diamond: [116, 80], hexagon: [132, 68] };
-const MINI = { rect: [24, 16], pill: [24, 13], circle: [17, 17], diamond: [24, 17], hexagon: [24, 16] };
-const INNER = { rect: 124, pill: 116, circle: 64, diamond: 70, hexagon: 100 };
-const POLY = {
-  diamond: [["50%", "0%"], ["100%", "50%"], ["50%", "100%"], ["0%", "50%"]],
-  hexagon: [["14%", "0%"], ["86%", "0%"], ["100%", "50%"], ["86%", "100%"], ["14%", "100%"], ["0%", "50%"]],
-};
 // A theme color at alpha a (0..1). Theme colors are #rrggbb[aa]; anything else is returned as is.
 const alpha = (c, a) => {
   const m = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(c ?? "");
@@ -39,7 +27,6 @@ const alpha = (c, a) => {
 // Colors a type may use: theme names, never the status colors (done/working/blocked) or the
 // red/green/yellow ansi colors that read like them.
 const TYPE_COLORS = ["accent", "foreground", "muted", "ansi4", "ansi5", "ansi6", "ansi12", "ansi13", "ansi14"];
-const SHAPE_NAMES = ["rect", "pill", "circle", "diamond", "hexagon"];
 const BRIEF_VARS = "{{team}} {{address}} {{role}} {{ROLE}} {{kind}} {{folder}} {{notes}} {{mission}} {{lead}} {{lead_role}} {{roster}} {{step}} {{steps}} {{before}} {{after}}";
 const FALLBACK_TYPES = [
   { name: "builder", label: "Builder", shape: "rect", color: "accent", readonly: false, builtin: true },
@@ -48,15 +35,15 @@ const FALLBACK_TYPES = [
 
 export default class AgentTeam extends View {
   init(_props, cx) {
-    this.size = { width: 1280, height: 800 };
-    this.plane = { width: 760, height: 460 };
+    this.page = "mission";      // mission | agents | review: the wizard step on screen
+    this.typePick = null;       // node id whose type list is open
+    this.addMenu = null;        // step whose "running agent" list is open
     this.folders = [];          // { path, name, group }
     this.types = FALLBACK_TYPES;
     this.nodes = [];
     this.nextId = 1;
     this.selected = null;
     this.menu = null;           // node id whose folder list is open in the inspector
-    this.drag = null;           // { kind: "node", id, dx, dy, x, y, moved } | { kind: "rail", agent, x, y } | { kind: "palette", type, x, y }
     this.preview = "";
     this.previewRole = null;    // whose brief this.preview is
     this.editing = null;        // the type editor's state, or null
@@ -109,8 +96,8 @@ export default class AgentTeam extends View {
   newNode(lead, extra = {}) {
     const node = {
       id: this.nextId++, lead, kind: lead ? "orchestrator" : (extra.kind && extra.kind !== "orchestrator" ? extra.kind : "builder"),
-      roleInput: InputState.new({ placeholder: lead ? "orchestrator" : "role", value: extra.role ?? (lead ? "orchestrator" : "") }),
-      notesInput: InputState.new({ placeholder: lead ? "notes (optional)" : "scope: what this member owns", value: extra.notes ?? "" }),
+      roleInput: InputState.new({ placeholder: lead ? "orchestrator" : "name, e.g. api", value: extra.role ?? (lead ? "orchestrator" : "") }),
+      notesInput: InputState.new({ placeholder: lead ? "notes (optional)" : "what it owns (optional)", value: extra.notes ?? "" }),
       folder: extra.folder ?? (extra.terminal ? null : this.tabFolder()), terminal: extra.terminal ?? null,
       step: Number.isInteger(extra.step) && extra.step >= 1 ? extra.step : 1,
     };
@@ -153,8 +140,9 @@ export default class AgentTeam extends View {
   resetCanvas() {
     for (const n of [...this.nodes]) this.removeNode(n);
     const lead = this.newNode(true);
-    this.newNode(false, { role: "builder" });
+    this.newNode(false, { role: "" });
     this.selected = lead.id;
+    this.page = "mission"; this.typePick = null; this.addMenu = null;
     this.phase = "edit"; this.progress = {}; this.message = ""; this.teamRecord = null;
   }
 
@@ -176,20 +164,29 @@ export default class AgentTeam extends View {
     };
   }
 
-  problems() {
+  problems() { return [...this.pageProblems("mission"), ...this.pageProblems("agents")]; }
+
+  // What blocks a wizard page. The orchestrator belongs to "mission", the members to "agents".
+  pageProblems(page) {
     const p = [];
-    const plan = this.plan();
-    if (!SLUG.test(plan.team)) p.push("Name the team (a-z, 0-9, -).");
-    const roles = new Set();
-    for (const n of this.nodes) {
+    const roles = new Map();
+    for (const n of this.nodes) { const r = this.role(n); if (r) roles.set(r, (roles.get(r) ?? 0) + 1); }
+    const check = (n, who) => {
       const r = this.role(n);
-      if (!r) p.push("Every node needs a role.");
-      else if (roles.has(r)) p.push(`Role "${r}" is used twice.`);
-      roles.add(r);
-      if (!n.terminal && !n.folder) p.push(`${r || "A node"}: pick a folder.`);
-      if (!n.lead && this.typeOf(n.kind).unknown) p.push(`${r || "A node"}: unknown type "${n.kind}".`);
-    }
-    if (this.nodes.filter((n) => !n.lead).length === 0) p.push("Add at least one member.");
+      if (!r) p.push(`${who}: give it a name.`);
+      else if (roles.get(r) > 1) p.push(`The name "${r}" is used twice.`);
+      if (!n.terminal && !n.folder) p.push(`${r || who}: pick a folder.`);
+      if (!n.lead && this.typeOf(n.kind).unknown) p.push(`${r || who}: unknown type "${n.kind}".`);
+    };
+    if (page === "mission") {
+      if (!SLUG.test(slug(this.teamInput.value()))) p.push("Name the team (a-z, 0-9, -).");
+      const lead = this.nodes.find((n) => n.lead);
+      if (lead) check(lead, "The orchestrator");
+    } else if (page === "agents") {
+      const ms = this.nodes.filter((n) => !n.lead);
+      if (!ms.length) p.push("Add at least one agent.");
+      ms.forEach((n) => check(n, `Step ${n.step} agent`));
+    } else return this.problems();
     return [...new Set(p)];
   }
 
@@ -197,7 +194,7 @@ export default class AgentTeam extends View {
   save() {
     try {
       localStorage.setItem(CANVAS_KEY, JSON.stringify({
-        team: this.teamInput.value(), mission: this.mission.value(), phase: this.phase === "starting" ? "edit" : this.phase,
+        team: this.teamInput.value(), mission: this.mission.value(), page: this.page, phase: this.phase === "starting" ? "edit" : this.phase,
         nodes: this.nodes.map((n) => ({ lead: n.lead, kind: n.kind, role: n.roleInput.value(), notes: n.notesInput.value(), folder: n.folder, terminal: n.terminal, step: n.lead ? undefined : n.step })),
       }));
     } catch {}
@@ -218,6 +215,7 @@ export default class AgentTeam extends View {
     this.normalizeSteps();
     this.selected = this.nodes.find((n) => n.lead).id;
     this.phase = s.phase === "running" ? "running" : "edit";
+    this.page = this.phase === "running" ? "review" : PAGES.some(([k]) => k === s.page) ? s.page : "mission";
     this.progress = {};
     this.schedulePreview(cx);
   }
@@ -231,6 +229,7 @@ export default class AgentTeam extends View {
     for (const m of b) nodes.push({ lead: false, kind: m.kind ?? "builder", role: m.role ?? "", notes: m.notes ?? "",
       folder: expand(m.folder), terminal: m.terminal ?? null, step: m.step });
     this.loadCanvas({ team: plan.team, mission: plan.mission, nodes }, cx);
+    this.page = "review";
     this.message = "Draft loaded from an agent. Check it, then press Start.";
   }
 
@@ -448,162 +447,353 @@ export default class AgentTeam extends View {
     return n.terminal ? this.statusOf(n.terminal) : null;
   }
 
-  // ---------- geometry ----------
-  laneKey(n) { return n.terminal ? (this.liveCwd(n.terminal) ?? n.folder ?? "") : (n.folder ?? ""); }
-  sizeOf(n) { return SIZES[this.typeOf(n.kind).shape] ?? SIZES.rect; }
-
-  // Lanes (rows: folders) x columns (steps). A cell's nodes sit side by side, centered in the column.
-  geom() {
-    const dragId = this.drag?.kind === "node" && this.drag.moved ? this.drag.id : null;
-    const members = this.nodes.filter((n) => !n.lead);
-    const lanes = [];
-    const byKey = new Map();
-    for (const n of members) {
-      const k = this.laneKey(n);
-      if (!byKey.has(k)) { const l = { key: k, folder: k || null, nodes: [] }; byKey.set(k, l); lanes.push(l); }
-      byKey.get(k).nodes.push(n);
-    }
-    if (!lanes.length) lanes.push({ key: "", folder: null, nodes: [] });
-    const cell = (step, l) => l.nodes.filter((n) => n.step === step && n.id !== dragId);
-    const cellW = (ns) => ns.reduce((a, n) => a + this.sizeOf(n)[0], 0) + Math.max(0, ns.length - 1) * NODE_GAP;
-    const steps = [...new Set(members.filter((n) => n.id !== dragId).map((n) => n.step))].sort((a, b) => a - b);
-    const cols = [];
-    let x = LANE_X + 16;
-    for (const step of steps) {
-      const w = Math.max(120, ...lanes.map((l) => cellW(cell(step, l))));
-      cols.push({ step, x0: x, w });
-      x += w + COL_GAP;
-    }
-    const avail = this.plane.height - TOP - HEAD - PAD - DROPZONE;
-    const laneH = Math.max(108, Math.min(150, avail / lanes.length));
-    const pos = new Map();
-    lanes.forEach((l, i) => {
-      l.top = TOP + HEAD + i * laneH; l.h = laneH - LANE_GAP;
-      cols.forEach((c, ci) => {
-        const ns = cell(c.step, l);
-        let cursor = c.x0 + (c.w - cellW(ns)) / 2;
-        for (const n of ns) {
-          const [w, h] = this.sizeOf(n);
-          pos.set(n.id, { x: cursor, y: l.top + (l.h - h) / 2, w, h, lane: l, col: ci });
-          cursor += w + NODE_GAP;
-        }
-      });
-    });
-    const lanesTop = TOP + HEAD, lanesBottom = lanesTop + lanes.length * laneH - LANE_GAP;
-    const lead = this.nodes.find((n) => n.lead);
-    if (lead) pos.set(lead.id, { x: 22, y: Math.max(lanesTop, lanesTop + (lanesBottom - lanesTop) / 2 - LEAD / 2), w: LEAD, h: LEAD, lane: null, col: -1 });
-    if (dragId != null) {
-      const n = this.nodes.find((k) => k.id === dragId);
-      const [w, h] = this.sizeOf(n);
-      pos.set(n.id, { x: this.drag.x - this.drag.dx, y: this.drag.y - this.drag.dy, w, h, lane: null, col: -1, dragging: true });
-    }
-    const dz = { top: lanesBottom + LANE_GAP, h: Math.max(0, Math.min(DROPZONE - 8, this.plane.height - lanesBottom - LANE_GAP - 6)) };
-    const right = cols.length ? cols[cols.length - 1].x0 + cols[cols.length - 1].w : LANE_X + 16;
-    return { lanes, cols, pos, laneH, dz, lanesTop, lanesBottom, right };
-  }
-
-  // The lane under y, "new" for the drop zone below the lanes, or null.
-  laneAt(g, y) {
-    const l = g.lanes.find((k) => y >= k.top && y < k.top + g.laneH);
-    if (l) return l;
-    return y >= g.dz.top ? "new" : null;
-  }
-
-  // The x of the bus between column c-1 and c (c = 0: the orchestrator's trunk).
-  busX(g, c) { return c === 0 ? TRUNK_X : g.cols[c - 1].x0 + g.cols[c - 1].w + COL_GAP / 2; }
-
-  // Where a drop at (x, y) lands: { step } (parallel, same step) or { insertAfter } (a new step), plus the lane.
-  // On a node: its step, or a new step after it near its right edge. Between columns or past the last: a new step.
-  dropTarget(g, x, y, excludeId) {
-    const lane = this.laneAt(g, y);
-    for (const n of this.nodes) {
-      const p = !n.lead && n.id !== excludeId && g.pos.get(n.id);
-      if (!p || p.dragging || x < p.x || x > p.x + p.w || y < p.y || y > p.y + p.h) continue;
-      return x > p.x + p.w - EDGE ? { insertAfter: n.step, lane: p.lane, node: n, edge: true } : { step: n.step, lane: p.lane, node: n };
-    }
-    const cols = g.cols;
-    if (!cols.length) return { step: 1, lane };
-    if (x < cols[0].x0) return { insertAfter: 0, lane };
-    for (let i = 0; i < cols.length; i++) {
-      const c = cols[i], next = cols[i + 1];
-      if (x <= c.x0 + c.w) return { step: c.step, lane };
-      if (!next || x < next.x0) return { insertAfter: c.step, lane };
-    }
-    return { step: cols[cols.length - 1].step, lane };
-  }
-
-  // ---------- drag ----------
-  planeMove(e, cx) {
-    if (!this.drag) return;
-    if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; }
-    const z = settings()?.zoom || 1;
-    const x = e.local_position.x / z, y = e.local_position.y / z;
-    // A press becomes a drag after 4px; until then a release is a click.
-    if (this.drag.sx == null) { this.drag.sx = x; this.drag.sy = y; }
-    if (!this.drag.moved && Math.hypot(x - this.drag.sx, y - this.drag.sy) < 4) return;
-    this.drag.moved = true;
-    this.drag.x = x; this.drag.y = y;
-    cx.notify();
-  }
-
-  planeUp(e, cx) {
-    const d = this.drag;
-    this.drag = null;
-    const inside = d && d.moved && d.x != null && d.x >= 0 && d.y >= 0 && d.x <= this.plane.width && d.y <= this.plane.height;
-    if (d?.kind === "node" && d.moved) {
-      const n = this.nodes.find((k) => k.id === d.id);
-      if (n && inside) {
-        const t = this.dropTarget(this.geom(), d.x, d.y, n.id);
-        n.step = this.stepFor(t, n);
-        if (t.lane && t.lane !== "new" && t.lane.folder && t.lane.key !== this.laneKey(n)) {
-          if (n.terminal) this.message = "A running agent stays in its own folder's lane.";
-          else n.folder = t.lane.folder;
-        }
-        this.normalizeSteps();
-      }
-    } else if (d?.kind === "rail") {
-      if (inside) this.dropAgent(d.agent, d.x, d.y);
-      else if (!d.moved) this.dropAgent(d.agent, null, null);
-    } else if (d?.kind === "palette") {
-      if (inside) this.dropType(d.type, d.x, d.y);
-      else if (!d.moved) this.openTypeEditor(d.type, "edit"); // a click on a palette type edits it
-    }
-    this.save();
-    this.schedulePreview(cx);
-    cx.notify();
-  }
-
-  dropType(type, x, y) {
-    if (this.phase === "running") { this.message = "The team is running: disband or start a new team to change it."; return; }
-    const g = this.geom();
-    const t = x == null ? { step: Math.max(1, this.stepCount()), lane: g.lanes[g.lanes.length - 1] } : this.dropTarget(g, x, y, null);
-    const folder = t.lane && t.lane !== "new" && t.lane.folder ? t.lane.folder : this.tabFolder() ?? this.nodes.find((n) => n.lead)?.folder ?? null;
-    const step = this.stepFor(t, null);
-    const n = this.newNode(false, { kind: type.name, role: this.uniqueRole(type.name), folder, step });
+  // ---------- model edits (wizard) ----------
+  addMember(step, extra = {}) {
+    const n = this.newNode(false, { kind: "builder", role: "", folder: this.lastFolder(), ...extra, step });
     this.normalizeSteps();
     this.selected = n.id;
+    return n;
   }
 
-  dropAgent(a, x, y) {
-    if (this.nodes.some((n) => n.terminal === a.address)) { this.message = `${a.address} is already on the canvas.`; return; }
-    const g = this.geom();
-    const lead = this.nodes.find((n) => n.lead);
-    const lp = lead && g.pos.get(lead.id);
-    const onLead = lp && x != null && x >= lp.x && x <= lp.x + lp.w && y >= lp.y && y <= lp.y + lp.h;
-    if (onLead || (x == null && lead && !lead.terminal && !lead.folder)) { lead.terminal = a.address; lead.folder = null; this.selected = lead.id; return; }
-    const t = x == null ? { step: Math.max(1, this.stepCount()) } : this.dropTarget(g, x, y, null);
-    // Dropped on a member's body: that member becomes this agent.
-    if (t.node && !t.edge) { t.node.terminal = a.address; t.node.folder = null; this.selected = t.node.id; return; }
-    const role = slug(a.tab_name) || slug(base(a.cwd)) || "builder";
-    const n = this.newNode(false, { role: this.uniqueRole(role), terminal: a.address, step: this.stepFor(t, null) });
+  // A new agent starts in the folder of the agent added last, else the orchestrator's.
+  lastFolder() {
+    const ms = this.nodes.filter((n) => !n.lead && n.folder);
+    return ms[ms.length - 1]?.folder ?? this.nodes.find((n) => n.lead)?.folder ?? this.tabFolder();
+  }
+
+  addRunning(a, step) {
+    if (this.nodes.some((n) => n.terminal === a.address)) { this.message = `${a.address} is already in this team.`; return; }
+    const role = slug(a.tab_name) || slug(base(a.cwd)) || "";
+    this.addMember(step, { role: role ? this.uniqueRole(role) : "", terminal: a.address, folder: null });
+  }
+
+  moveMember(n, delta) {
+    const total = this.stepCount();
+    const alone = this.nodes.filter((x) => !x.lead && x.step === n.step).length === 1;
+    if (delta > 0 && n.step === total && alone) return;
+    if (delta > 0 && n.step === total) n.step = total + 1;       // its own new last step
+    else n.step = Math.max(1, n.step + delta);
     this.normalizeSteps();
-    this.selected = n.id;
+  }
+
+  swapSteps(a, b) {
+    for (const n of this.nodes) if (!n.lead) n.step = n.step === a ? b : n.step === b ? a : n.step;
+  }
+
+  removeStep(k) {
+    for (const n of this.nodes.filter((x) => !x.lead && x.step === k)) this.removeNode(n);
   }
 
   uniqueRole(r) {
     const used = new Set(this.nodes.map((n) => this.role(n)));
     if (!used.has(r)) return r;
     for (let i = 2; ; i++) if (!used.has(`${r}-${i}`)) return `${r}-${i}`;
+  }
+
+  go(page, cx) {
+    this.page = page; this.typePick = null; this.addMenu = null; this.menu = null;
+    if (page === "review" && !this.nodes.some((n) => n.id === this.selected)) this.selected = this.nodes[0]?.id ?? null;
+    this.save(); this.schedulePreview(cx); cx.notify();
+  }
+
+  // ---------- drawing ----------
+  // A type's swatch: a small filled square in its color.
+  mini(type, t) {
+    const c = this.typeColor(type, t);
+    return div().w(14).h(14).flex_none().rounded(4).bg(c).border_1().border_color(c);
+  }
+
+  statusColor(st, t) { return ({ working: t.working, blocked: t.blocked, done: t.done })[st] ?? null; }
+
+  // A filled card: soft fill in the type color, a solid bar on the left, name, type, folder, status.
+  cardView(n, t, o = {}) {
+    const type = n.lead ? { name: "orchestrator", label: "Orchestrator", color: "foreground" } : n.sample ?? this.typeOf(n.kind);
+    const c = n.lead ? t.foreground : this.typeColor(type, t);
+    const st = n.sample ? null : this.statusFor(n);
+    const sc = this.statusColor(st, t);
+    const w = o.w ?? 210, h = 62;
+    const name = o.sampleName ?? (this.role(n) || "unnamed");
+    const sub = o.sampleSub ?? (n.terminal ? `${n.terminal} · ${short(this.liveCwd(n.terminal) ?? "")}` : n.folder ? short(n.folder) : "no folder");
+    const sel = !n.sample && o.selectable && this.selected === n.id;
+    const dot = st === "done" ? "✓" : st === "blocked" ? "!" : null;
+    return div().id(o.id ?? `card-${n.id ?? "sample"}`).relative().w(w).h(h).flex_none().rounded(10).overflow_hidden().bg(t.popover)
+      .border_1().border_color(sel ? t.foreground : sc ?? alpha(c, 0.5))
+      .when(st === "gone", (el) => el.opacity(0.45))
+      .when(Boolean(o.onClick), (el) => el.cursor_pointer().hover((s) => s.border_color(t.foreground)).on_click((_e, cx) => o.onClick(cx)))
+      .child(div().absolute().top(0).left(0).size_full().bg(alpha(sc ?? c, n.lead ? 0.08 : 0.24)))
+      .child(div().absolute().top(0).left(0).w(4).h_full().bg(sc ?? c))
+      .child(v_flex().relative().size_full().pl(14).pr(10).justify_center().gap(1)
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(this.role(n) || o.sampleName ? t.foreground : t.blocked).child(name))
+          .when(st === "working", (el) => el.child(div().w(8).h(8).rounded_full().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1400 })))
+          .when(Boolean(dot), (el) => el.child(div().w(16).h(16).rounded_full().bg(sc).flex().items_center().justify_center()
+            .text_size(10).font_bold().text_color(t.background).child(dot))))
+        .child(div().truncate().text_size(11).font_medium().text_color(c).child(st && st !== "idle" ? `${type.label} · ${st}` : type.label))
+        .child(div().truncate().text_size(10.5).text_color(t.dim).child(sub)));
+  }
+
+  // ---------- view ----------
+  render(cx) {
+    const t = theme();
+    const running = this.phase === "running";
+    const starting = this.phase === "starting";
+    if ((running || starting) && this.page !== "review") this.page = "review";
+    const ui = this.kit(t);
+
+    // Top bar: title, stepper, New team.
+    const idx = PAGES.findIndex(([k]) => k === this.page);
+    const stepper = h_flex().flex_1().justify_center().items_center().gap(6).children(PAGES.flatMap(([k, label], i) => {
+      const on = i === idx;
+      const ok = k !== "review" && this.pageProblems(k).length === 0;
+      const locked = running || starting;
+      const pill = h_flex().id(`page-${k}`).h(30).pl(4).pr(12).gap(8).items_center().rounded_full()
+        .bg(on ? t.selected : t.chrome).border_1().border_color(on ? t.accent : t.border)
+        .when(!locked, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.go(k, cx)))
+        .when(locked && !on, (el) => el.opacity(0.45))
+        .child(div().w(22).h(22).rounded_full().flex().items_center().justify_center().text_size(11).font_bold()
+          .bg(on ? t.accent : ok ? alpha(t.done, 0.25) : t.raised).text_color(on ? t.accent_foreground : ok ? t.done : t.muted)
+          .child(ok && !on ? "✓" : String(i + 1)))
+        .child(div().text_size(12.5).font_medium().text_color(on ? t.foreground : t.muted).child(label));
+      return i === 0 ? [pill] : [div().w(28).h(1).bg(t.border), pill];
+    }));
+    const top = h_flex().h(54).px(16).gap(12).items_center().border_b_1().border_color(t.border).bg(t.chrome)
+      .child(div().w(200).text_size(15).font_semibold().child("Agent team"))
+      .child(stepper)
+      .child(h_flex().w(200).justify_end().gap(10).items_center()
+        .child(ui.button("new", "New team", "plain", (cx) => { this.resetCanvas(); this.teamInput.set_value(""); this.mission.set_value(""); this.save(); this.schedulePreview(cx); cx.notify(); }, starting))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")));
+
+    const body = this.page === "mission" ? this.missionPage(t, ui) : this.page === "agents" ? this.agentsPage(t, ui) : this.reviewPage(t, ui);
+
+    // Footer: what blocks this page, Back / Next (or Start).
+    const probs = this.pageProblems(this.page);
+    const note = this.message && (this.page === "review" || running) ? this.message : probs[0] ?? (this.page === "review" ? "Ready to start." : "");
+    const noteBad = !running && probs.length > 0 && !(this.message && this.page === "review");
+    const footer = h_flex().h(58).flex_none().px(16).gap(10).items_center().border_t_1().border_color(t.border).bg(t.chrome)
+      .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(noteBad ? t.blocked : running ? t.done : t.muted)
+        .child(probs.length > 1 && noteBad ? `${note}  (+${probs.length - 1} more)` : note))
+      .when(idx > 0 && !running && !starting, (el) => el.child(ui.button("back", "← Back", "plain", (cx) => this.go(PAGES[idx - 1][0], cx))))
+      .when(idx < PAGES.length - 1, (el) => el.child(ui.button("next", `Next: ${PAGES[idx + 1][1]} →`, "primary", (cx) => this.go(PAGES[idx + 1][0], cx))))
+      .when(this.page === "review" && !running, (el) => el.child(h_flex().id("start").h(36).px(22).justify_center().items_center().rounded(9)
+        .bg(t.done).text_color(t.background).text_size(14).font_semibold()
+        .when(!starting && this.problems().length === 0, (b) => b.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.start(cx)))
+        .when(starting || this.problems().length > 0, (b) => b.opacity(0.45))
+        .child(starting ? "Starting…" : "Start team")));
+
+    return v_flex().id("root").size_full().bg(t.surface).text_color(t.foreground)
+      .child(top)
+      .child(h_flex().flex_1().min_h(0).child(body).when(Boolean(this.editing), (el) => el.child(this.typeEditorView(t))))
+      .child(footer);
+  }
+
+  // Small shared pieces.
+  kit(t) {
+    return {
+      button: (id, text, kind, action, disabled = false) => h_flex().id(id).h(32).px(14).items_center().rounded(8).flex_none()
+        .border_1().border_color(kind === "primary" ? t.solid : t.input).bg(kind === "primary" ? t.solid : t.raised)
+        .text_color(kind === "primary" ? t.solid_foreground : kind === "danger" ? t.blocked : t.foreground)
+        .text_size(12.5).font_medium().when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => action(cx)))
+        .when(disabled, (el) => el.opacity(0.45)).child(text),
+      small: (id, text, action, enabled = true, danger = false) => h_flex().id(id).h(26).px(8).items_center().justify_center().rounded(6).flex_none()
+        .border_1().border_color(t.border).text_size(12).text_color(danger ? t.blocked : t.muted)
+        .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => action(cx)))
+        .when(!enabled, (el) => el.opacity(0.35)).child(text),
+      label: (text, hint) => h_flex().pt(10).pb(4).gap(8).items_center()
+        .child(div().text_size(12).font_medium().text_color(t.foreground).child(text))
+        .when(Boolean(hint), (el) => el.child(div().text_size(11).text_color(t.dim).child(hint))),
+      field: (state, bad = false) => Input.new(state).h(34).px(10).rounded(8).border_1().border_color(bad ? t.blocked : t.input).bg(t.background).text_size(13),
+      section: (title, sub) => v_flex().gap(2).pb(4)
+        .child(div().text_size(16).font_semibold().child(title))
+        .when(Boolean(sub), (el) => el.child(div().text_size(12).text_color(t.muted).child(sub))),
+    };
+  }
+
+  // A folder button that opens the folder list under it.
+  folderButton(n, t, ui) {
+    if (n.terminal) {
+      return h_flex().gap(6).items_center()
+        .child(h_flex().id(`go-${n.id}`).flex_1().min_w(0).h(34).px(10).items_center().rounded(8).bg(t.raised).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).on_click(() => run("agent.focus", { terminal: n.terminal }))
+          .child(div().truncate().text_size(12).child(`agent ${n.terminal} · ${short(this.liveCwd(n.terminal) ?? "")}`)))
+        .when(this.phase !== "running", (el) => el.child(ui.small(`unbind-${n.id}`, "×", (cx) => { n.terminal = null; n.folder = this.lastFolder(); this.save(); cx.notify(); })));
+    }
+    return h_flex().id(`folder-${n.id}`).h(34).px(10).gap(6).items_center().rounded(8).border_1().border_color(n.folder ? t.input : t.blocked)
+      .bg(t.background).cursor_pointer().hover((s) => s.border_color(t.accent))
+      .on_click((_e, cx) => { this.menu = this.menu === n.id ? null : n.id; this.typePick = null; cx.notify(); })
+      .child(div().flex_1().truncate().text_size(12.5).text_color(n.folder ? t.foreground : t.blocked).child(n.folder ? short(n.folder) : "Pick a project folder"))
+      .child(div().text_size(10).text_color(t.dim).child(this.menu === n.id ? "▴" : "▾"));
+  }
+
+  // ① Mission: team name, mission, orchestrator. Saved teams on the right.
+  missionPage(t, ui) {
+    const lead = this.nodes.find((n) => n.lead);
+    const live = new Map(terminals().map((x) => [x.address, x]));
+    const form = v_flex().id("mission-form").flex_1().min_w(0).h_full().overflow_y_scrollbar().px(40).py(24)
+      .child(v_flex().w_full().max_w(760).gap(2)
+        .child(ui.section("What should the team do?", "The orchestrator gets the mission and coordinates the agents you add in the next step."))
+        .child(ui.label("Team name *", "a-z, 0-9, -  ·  names the team's tabs"))
+        .child(ui.field(this.teamInput, !SLUG.test(slug(this.teamInput.value()))).w(320))
+        .child(ui.label("Mission", "empty = the orchestrator waits for you"))
+        .child(Textarea.new(this.mission).h(180).p(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(13))
+        .child(div().h(18))
+        .child(ui.section("Orchestrator", "One agent that plans, hands out work and checks it."))
+        .child(h_flex().gap(16).items_start()
+          .child(v_flex().w(240).flex_none()
+            .child(ui.label("Name *", "tab title and address"))
+            .child(ui.field(lead.roleInput, !this.role(lead))))
+          .child(v_flex().flex_1().min_w(0)
+            .child(ui.label("Folder *", "where it runs"))
+            .child(this.folderButton(lead, t, ui))))
+        .when(this.menu === lead.id, (el) => el.child(div().pt(6).child(this.folderList(lead, t))))
+        .child(ui.label("Notes", "optional"))
+        .child(ui.field(lead.notesInput)));
+    const saved = v_flex().id("saved").w(260).flex_none().h_full().bg(t.chrome).border_l_1().border_color(t.border).px(12).py(16).gap(2).overflow_y_scrollbar()
+      .child(div().pb(6).text_size(12).font_medium().text_color(t.muted).child("Saved teams"))
+      .when(this.records.length === 0, (el) => el.child(div().text_size(12).text_color(t.dim).child("None yet. Teams you start show here.")))
+      .children(this.records.map((r) => h_flex().id(`rec-${r.team}`).gap(8).px(8).py(7).rounded(7).items_center().cursor_pointer()
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.openRecord(r, cx); this.page = "review"; cx.notify(); })
+        .child(div().w(8).h(8).rounded_full().bg(r.members.some((m) => live.has(m.terminal)) ? t.done : t.dim))
+        .child(div().text_size(12.5).flex_1().truncate().child(r.team))
+        .child(div().text_size(11).text_color(t.dim).child(`${r.members.length} agents`))));
+    return h_flex().flex_1().min_w(0).h_full().child(form).child(saved);
+  }
+
+  // ② Agents: steps top to bottom; agents inside a step run in parallel.
+  agentsPage(t, ui) {
+    const total = this.stepCount();
+    const onTeam = new Set(this.nodes.map((n) => n.terminal).filter(Boolean));
+    const free = agents().filter((a) => !onTeam.has(a.address));
+    const changed = (cx) => { this.save(); this.schedulePreview(cx); cx.notify(); };
+    const cols = h_flex().gap(10).pl(23).pr(16).pt(2).text_size(11).text_color(t.dim)
+      .child(div().w(170).child("Name *")).child(div().w(150).child("Type")).child(div().flex_1().child("Folder *"))
+      .child(div().w(190).child("Notes")).child(div().w(94));
+    const stepCard = (k) => {
+      const ms = this.nodes.filter((n) => !n.lead && n.step === k);
+      const head = h_flex().gap(10).items_center().px(14).py(10)
+        .child(div().w(24).h(24).rounded_full().flex().items_center().justify_center().text_size(12).font_bold().bg(t.accent).text_color(t.accent_foreground).child(String(k)))
+        .child(div().text_size(13.5).font_semibold().child(`Step ${k}`))
+        .child(div().flex_1().text_size(12).text_color(t.muted)
+          .child((k === 1 ? "starts first" : `starts when step ${k - 1} is done`) + (ms.length > 1 ? ` · ${ms.length} agents run in parallel` : "")))
+        .child(ui.small(`up-${k}`, "↑", (cx) => { this.swapSteps(k, k - 1); changed(cx); }, k > 1))
+        .child(ui.small(`down-${k}`, "↓", (cx) => { this.swapSteps(k, k + 1); changed(cx); }, k < total))
+        .child(ui.small(`rm-step-${k}`, "Remove step", (cx) => { this.removeStep(k); changed(cx); }, total > 1, true));
+      const rows = ms.flatMap((n) => {
+        const out = [this.memberRow(n, t, ui, changed)];
+        if (this.typePick === n.id) out.push(h_flex().flex_wrap().gap(6).px(14).pb(8).children(this.types.map((ty) =>
+          h_flex().id(`pick-${n.id}-${ty.name}`).h(30).px(10).gap(6).items_center().rounded(7).border_1()
+            .border_color(ty.name === n.kind ? this.typeColor(ty, t) : t.border).bg(ty.name === n.kind ? alpha(this.typeColor(ty, t), 0.16) : t.background)
+            .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { n.kind = ty.name; this.typePick = null; changed(cx); })
+            .child(this.mini(ty, t)).child(ty.label).when(ty.readonly, (el) => el.child(div().text_size(10.5).text_color(t.dim).child("read-only"))))));
+        if (this.menu === n.id) out.push(div().px(14).pb(8).child(this.folderList(n, t)));
+        return out;
+      });
+      const add = h_flex().gap(8).px(14).py(10)
+        .child(h_flex().id(`add-${k}`).h(30).px(10).items_center().rounded(7).border_1().border_dashed().border_color(t.input)
+          .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { this.addMember(k); changed(cx); }).child(ms.length ? "+ Add a parallel agent" : "+ Add agent"))
+        .when(free.length > 0, (el) => el.child(h_flex().id(`addrun-${k}`).h(30).px(10).items_center().rounded(7).border_1().border_dashed().border_color(t.input)
+          .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { this.addMenu = this.addMenu === k ? null : k; cx.notify(); }).child(`+ Use a running agent ${this.addMenu === k ? "▴" : "▾"}`)));
+      const runList = this.addMenu === k ? v_flex().px(14).pb(10).gap(2).children(free.map((a) =>
+        h_flex().id(`run-${k}-${a.address}`).gap(8).px(8).py(6).rounded(7).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { this.addRunning(a, k); this.addMenu = null; changed(cx); })
+          .child(div().w(8).h(8).rounded_full().bg(this.statusColor(a.status, t) ?? t.dim))
+          .child(div().text_size(12.5).truncate().child(a.tab_name || a.title || a.address))
+          .child(div().text_size(11).text_color(t.dim).truncate().child(`${a.space_name} · ${a.address}`)))) : null;
+      return v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.chrome)
+        .child(head).child(cols).child(v_flex().gap(6).pt(4).children(rows)).child(add).when(Boolean(runList), (el) => el.child(runList));
+    };
+    const then = () => h_flex().h(30).pl(26).gap(8).items_center()
+      .child(div().w(2).h_full().bg(t.input)).child(div().text_size(11).text_color(t.dim).child("then"));
+    const list = v_flex().w_full().max_w(1000).gap(0)
+      .child(ui.section("Who does the work?", "Steps run top to bottom. Agents in the same step work at the same time. Every agent needs a name: it is its tab title and its address."))
+      .child(div().h(10))
+      .child(h_flex().gap(10).items_center().pb(2)
+        .child(this.cardView(this.nodes.find((n) => n.lead), t, { w: 230, id: "lead-mini" }))
+        .child(div().text_size(11.5).text_color(t.dim).child("hands the work to step 1")))
+      .child(then())
+      .children(Array.from({ length: total }, (_, i) => i + 1).flatMap((k) => (k === 1 ? [stepCard(k)] : [then(), stepCard(k)])))
+      .child(h_flex().pt(12).child(h_flex().id("add-step").h(34).px(14).items_center().rounded(8).border_1().border_dashed().border_color(t.input)
+        .text_size(12.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.addMember(total + 1); changed(cx); }).child(`+ Add step ${total + 1}`)));
+    const typesCol = this.editing ? null : v_flex().id("types").w(250).flex_none().h_full().bg(t.chrome).border_l_1().border_color(t.border).px(12).py(16).gap(4).overflow_y_scrollbar()
+      .child(div().pb(4).text_size(12).font_medium().text_color(t.muted).child("Agent types · click to edit"))
+      .children(this.types.map((ty) => h_flex().id(`type-${ty.name}`).gap(10).px(8).py(7).rounded(8).items_center().cursor_pointer()
+        .bg(alpha(this.typeColor(ty, t), 0.16)).hover((s) => s.bg(alpha(this.typeColor(ty, t), 0.28)))
+        .on_click((_e, cx) => { this.openTypeEditor(ty, "edit"); cx.notify(); })
+        .child(this.mini(ty, t))
+        .child(v_flex().min_w(0).flex_1()
+          .child(div().text_size(12.5).truncate().child(ty.label))
+          .child(div().text_size(10.5).text_color(t.dim).truncate().child(ty.readonly ? "read-only" : "can edit files")))))
+      .child(h_flex().id("new-type").mt(4).h(32).px(10).items_center().rounded(8).border_1().border_dashed().border_color(t.input)
+        .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.openTypeEditor(null, "new"); cx.notify(); }).child("+ New type"));
+    return h_flex().flex_1().min_w(0).h_full()
+      .child(v_flex().id("agents-list").flex_1().min_w(0).h_full().overflow_y_scrollbar().px(32).py(22).child(list))
+      .when(Boolean(typesCol), (el) => el.child(typesCol));
+  }
+
+  // One agent in a step: a filled row in its type color.
+  memberRow(n, t, ui, changed) {
+    const ty = this.typeOf(n.kind);
+    const c = this.typeColor(ty, t);
+    const named = Boolean(this.role(n));
+    return div().id(`row-${n.id}`).relative().mx(8).rounded(9).overflow_hidden().bg(t.popover).border_1().border_color(alpha(c, 0.45))
+      .child(div().absolute().top(0).left(0).size_full().bg(alpha(c, 0.2)))
+      .child(div().absolute().top(0).left(0).w(4).h_full().bg(c))
+      .child(h_flex().relative().gap(10).pl(14).pr(8).py(8).items_center()
+        .child(ui.field(n.roleInput, !named).w(170))
+        .child(h_flex().id(`type-btn-${n.id}`).w(150).h(34).px(10).gap(8).items_center().rounded(8).border_1().border_color(t.input).bg(t.background)
+          .cursor_pointer().hover((s) => s.border_color(t.accent))
+          .on_click((_e, cx) => { this.typePick = this.typePick === n.id ? null : n.id; this.menu = null; cx.notify(); })
+          .child(this.mini(ty, t)).child(div().flex_1().truncate().text_size(12.5).text_color(ty.unknown ? t.blocked : t.foreground).child(ty.label))
+          .child(div().text_size(10).text_color(t.dim).child(this.typePick === n.id ? "▴" : "▾")))
+        .child(div().flex_1().min_w(0).child(this.folderButton(n, t, ui)))
+        .child(ui.field(n.notesInput).w(190))
+        .child(ui.small(`mup-${n.id}`, "↑", (cx) => { this.moveMember(n, -1); changed(cx); }, n.step > 1))
+        .child(ui.small(`mdown-${n.id}`, "↓", (cx) => { this.moveMember(n, 1); changed(cx); },
+          n.step < this.stepCount() || this.nodes.filter((x) => !x.lead && x.step === n.step).length > 1))
+        .child(ui.small(`rm-${n.id}`, "×", (cx) => { this.removeNode(n); changed(cx); }, true, true)));
+  }
+
+  // ③ Review & start: the flow, read-only, top to bottom. Click a card to read its brief.
+  reviewPage(t, ui) {
+    const running = this.phase === "running";
+    const lead = this.nodes.find((n) => n.lead);
+    const total = this.stepCount();
+    const pick = (n) => (cx) => { this.selected = n.id; this.schedulePreview(cx); cx.notify(); };
+    const arrow = () => v_flex().items_center().py(2)
+      .child(div().w(2).h(16).bg(t.input)).child(div().text_size(10).text_color(t.input).child("▼"));
+    const flow = v_flex().items_center().gap(0)
+      .child(this.cardView(lead, t, { w: 240, selectable: true, onClick: pick(lead) }))
+      .children(Array.from({ length: total }, (_, i) => i + 1).flatMap((k) => {
+        const ms = this.nodes.filter((n) => !n.lead && n.step === k);
+        return [arrow(), v_flex().items_center().gap(6)
+          .child(div().text_size(11).font_medium().text_color(t.dim).child(ms.length > 1 ? `Step ${k} · in parallel` : `Step ${k}`))
+          .child(h_flex().flex_wrap().justify_center().gap(10).max_w(700)
+            .children(ms.map((n) => this.cardView(n, t, { selectable: true, onClick: pick(n) }))))];
+      }));
+    const sel = this.nodes.find((n) => n.id === this.selected);
+    const side = v_flex().w(460).flex_none().h_full().bg(t.chrome).border_l_1().border_color(t.border).p(14).gap(8)
+      .child(div().text_size(12).font_medium().text_color(t.muted).truncate()
+        .child(sel ? `Brief for ${this.role(sel) || "unnamed"}${sel.terminal ? " · " + sel.terminal : ""}` : "Brief"))
+      .child(div().id("preview").flex_1().min_h(0).p(10).rounded(8).border_1().border_color(t.border).bg(t.background).overflow_y_scrollbar()
+        .text_size(11.5).line_height(1.45).text_color(t.muted).font_family(settings()?.font_family ?? "Menlo")
+        .child(!sel ? "Click a card to read its brief." : this.previewRole === this.role(sel) && this.preview ? this.preview : "…"))
+      .when(running, (el) => el
+        .child(div().pt(4).text_size(12).font_medium().text_color(t.muted).child("Talk to the team"))
+        .child(Input.new(this.broadcast).h(34).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5))
+        .child(h_flex().gap(6).child(ui.button("rebrief", "Send briefs again", "plain", (cx) => this.rebrief(cx)))
+          .child(ui.button("disband", "Disband", "danger", (cx) => this.disband(cx)))));
+    const probs = running ? [] : this.problems();
+    const main = v_flex().id("review-flow").flex_1().min_w(0).h_full().overflow_y_scrollbar().px(32).py(22).gap(14)
+      .child(ui.section(running ? `Team ${slug(this.teamInput.value())} is running` : `Review team ${slug(this.teamInput.value()) || "(no name yet)"}`,
+        running ? "Cards show each agent's live status. Click one to read its brief." : "Check the flow and each brief, then press Start team. Each agent opens as a tab in this space."))
+      .when(probs.length > 0, (el) => el.child(v_flex().gap(3).p(10).rounded(8).border_1().border_color(t.blocked).bg(alpha(t.blocked, 0.08))
+        .children(probs.map((p) => div().text_size(12).text_color(t.blocked).child(p)))))
+      .child(div().w_full().py(8).child(flow));
+    return h_flex().flex_1().min_w(0).h_full().child(main).child(side);
   }
 
   // ---------- type editor ----------
@@ -693,8 +883,6 @@ export default class AgentTeam extends View {
       .when(e.busy, (el) => el.opacity(0.5)).child(text);
     const used = editingExisting ? this.nodes.filter((n) => !n.lead && n.kind === e.orig.name).length : 0;
     const colors = TYPE_COLORS.includes(e.color) ? TYPE_COLORS : [...TYPE_COLORS, e.color];
-    const [pw, ph] = SIZES[e.shape] ?? SIZES.rect;
-    const scale = 0.62;
 
     const body = v_flex().id("type-editor-body").flex_1().min_h(0).p(12).gap(6).overflow_y_scrollbar()
       .child(h_flex().gap(8).items_center()
@@ -702,25 +890,14 @@ export default class AgentTeam extends View {
         .when(editingExisting && e.orig.builtin, (el) => el.child(div().text_size(10.5).px(6).py(1).rounded(5).border_1().border_color(t.border).text_color(t.dim).child("built-in")))
         .child(h_flex().id("close-editor").w(24).h(24).justify_center().items_center().rounded(6).text_color(t.muted).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.closeTypeEditor(); cx.notify(); }).child("×")))
-      // Live preview of the node this type draws.
-      .child(h_flex().h(Math.round(ph * scale) + 20).justify_center().items_center().rounded(8).bg(t.canvas)
-        .child(div().relative().w(Math.round(pw * scale)).h(Math.round(ph * scale))
-          .child(this.shapeView(e.shape, Math.round(pw * scale), Math.round(ph * scale), { fill: t.popover, stroke: this.typeColor(live, t), sw: 1.5 }))
-          .child(v_flex().absolute().top(0).left(0).w(Math.round(pw * scale)).h(Math.round(ph * scale)).items_center().justify_center()
-            .child(div().max_w(Math.round(pw * scale) - 10).truncate().text_size(10.5).font_semibold().child(live.label)))))
+      // Live preview of a card of this type.
+      .child(h_flex().h(84).px(16).justify_center().items_center().rounded(8).bg(t.canvas)
+        .child(this.cardView({ lead: false, kind: live.name, sample: live }, t, { w: 210, sampleName: "agent-name", sampleSub: "~/project" })))
       .child(label("Name (used as kind in plans)"))
       .child(editingExisting
         ? h_flex().h(30).px(8).items_center().rounded(7).border_1().border_color(t.border).text_size(13).text_color(t.muted).child(`${e.orig.name}  🔒`)
         : field(e.name))
       .child(label("Label")).child(field(e.label))
-      .child(label("Shape"))
-      .child(h_flex().flex_wrap().gap(5).children(SHAPE_NAMES.map((sh) => {
-        const on = e.shape === sh;
-        return h_flex().id(`shape-${sh}`).h(28).pl(2).pr(8).gap(2).items_center().rounded(6).border_1()
-          .border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background).text_size(11.5).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { e.shape = sh; cx.notify(); })
-          .child(this.mini({ ...live, shape: sh }, t)).child(sh);
-      })))
       .child(label(`Color · ${e.color}`))
       .child(h_flex().flex_wrap().gap(6).children(colors.map((c) => {
         const on = e.color === c;
@@ -733,7 +910,7 @@ export default class AgentTeam extends View {
           .child(div().w(14).h(14).rounded_full().bg(t.background)))
         .child(v_flex()
           .child(div().text_size(12.5).child("Read-only"))
-          .child(div().text_size(10.5).text_color(t.dim).child("drawn with a dashed connector; the brief should say: no edits"))))
+          .child(div().text_size(10.5).text_color(t.dim).child("its brief should say: no edits"))))
       .child(label("Brief"))
       .child(Textarea.new(e.template).h(200).p(8).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12)
         .font_family(settings()?.font_family ?? "Menlo"))
@@ -745,375 +922,9 @@ export default class AgentTeam extends View {
       .child(h_flex().gap(6).flex_wrap()
         .child(btn("save-type", e.busy ? "Saving…" : "Save", "primary", (cx) => this.saveType(cx)))
         .when(editingExisting, (el) => el.child(btn("dup-type", "Duplicate", "plain", (cx) => { this.openTypeEditor(e.orig, "new"); cx.notify(); })))
-        .when(editingExisting && !e.orig.builtin, (el) => el.child(btn("del-type", used ? `Delete (${used} on canvas)` : "Delete", "danger", (cx) => this.removeType(cx))))
+        .when(editingExisting && !e.orig.builtin, (el) => el.child(btn("del-type", used ? `Delete (${used} in this team)` : "Delete", "danger", (cx) => this.removeType(cx))))
         .when(editingExisting && e.orig.builtin, (el) => el.child(btn("reset-type", "Reset to default", "plain", (cx) => this.removeType(cx)))));
     return v_flex().id("type-editor").w(400).flex_none().h_full().bg(t.chrome).border_l_1().border_color(t.border).child(body).child(footer);
-  }
-
-  // ---------- drawing ----------
-  // A shape of w x h: fill, optional status tint, outline (optionally pulsing).
-  shapeView(shape, w, h, o) {
-    const layer = (el) => el.absolute().top(0).left(0).w(w).h(h);
-    const out = div().absolute().top(0).left(0).w(w).h(h);
-    if (POLY[shape]) {
-      const poly = (b) => b.add_polygon(POLY[shape], true).build();
-      out.child(layer(window.paint_path(poly(PathBuilder.fill()), o.fill)));
-      if (o.tint) out.child(layer(window.paint_path(poly(PathBuilder.fill()), alpha(o.tint, 0.22))));
-      out.child(layer(window.paint_path(poly(PathBuilder.stroke(o.sw)), o.stroke))
-        .when(Boolean(o.pulse), (el) => el.loop("opacity", { from: 0.25, to: 1, period: 1400 })));
-    } else {
-      const r = shape === "rect" ? Math.min(10, h / 4) : Math.min(w, h) / 2;
-      out.child(layer(div()).rounded(r).bg(o.fill));
-      if (o.tint) out.child(layer(div()).rounded(r).bg(alpha(o.tint, 0.22)));
-      out.child(layer(div()).rounded(r).border(o.sw).border_color(o.stroke)
-        .when(Boolean(o.pulse), (el) => el.loop("opacity", { from: 0.25, to: 1, period: 1400 })));
-    }
-    return out;
-  }
-
-  mini(type, t) {
-    const shape = type.shape in SIZES ? type.shape : "rect";
-    const [w, h] = MINI[shape];
-    return div().relative().w(24).h(18).flex_none().flex().items_center().justify_center()
-      .child(div().relative().w(w).h(h).child(this.shapeView(shape, w, h, { fill: t.popover, stroke: this.typeColor(type, t), sw: 1.5 })));
-  }
-
-  nodeView(n, p, t, running) {
-    const type = n.lead ? { name: "orchestrator", label: "orchestrator", shape: "circle", color: "foreground" } : this.typeOf(n.kind);
-    const st = this.statusFor(n);
-    const tc = n.lead ? t.foreground : this.typeColor(type, t);
-    const look = { fill: t.popover, stroke: tc, sw: n.lead ? 2.5 : 1.5, tint: null, pulse: false };
-    if (st === "done") Object.assign(look, { stroke: t.done, sw: 2.5, tint: t.done });
-    else if (st === "working") Object.assign(look, { stroke: t.working, sw: 2.5, pulse: true });
-    else if (st === "blocked") Object.assign(look, { stroke: t.blocked, sw: 2.5, tint: t.blocked });
-    const shape = n.lead ? "circle" : (type.shape in SIZES ? type.shape : "rect");
-    const isSel = this.selected === n.id;
-    const where = n.terminal ? n.terminal : n.folder ? base(n.folder) : "no folder";
-    // Small shapes show only the status word (the lane already names the folder).
-    const small = n.lead || shape === "circle" || shape === "diamond";
-    const sub = st && st !== "idle" ? (small ? st : `${st} · ${where}`) : small ? (n.terminal ?? "") : where;
-    const inner = n.lead ? 80 : INNER[shape];
-    // Badge on the outline's upper-right edge.
-    const bpos = shape === "circle" ? [p.h * 0.146 - 9, p.w * 0.146 - 9] : shape === "diamond" ? [p.h * 0.25 - 11, p.w * 0.25 - 11]
-      : shape === "hexagon" ? [-7, p.w * 0.14 - 7] : [-7, -7];
-    const badge = (text, bg) => div().absolute().top(bpos[0]).right(bpos[1]).w(18).h(18).rounded_full().bg(bg).flex().items_center().justify_center()
-      .text_size(11).font_bold().text_color(t.background).child(text);
-    const dragging = this.drag?.kind === "node" && this.drag.id === n.id && this.drag.moved;
-    return div().id(`node-${n.id}`).absolute().left(p.x).top(p.y).w(p.w).h(p.h)
-      .when(!n.lead && !running, (el) => el.cursor_grab())
-      .when(n.lead || running, (el) => el.cursor_pointer())
-      .when(st === "gone", (el) => el.opacity(0.45))
-      .when(dragging, (el) => el.opacity(0.85))
-      .on_mouse_down("left", (e, cx) => {
-        cx.stop_propagation();
-        if (this.selected !== n.id) this.menu = null;
-        this.selected = n.id;
-        const z = settings()?.zoom || 1;
-        if (!n.lead && !running && e.local_position) {
-          const dx = e.local_position.x / z, dy = e.local_position.y / z;
-          this.drag = { kind: "node", id: n.id, dx, dy, sx: p.x + dx, sy: p.y + dy, x: null, y: null, moved: false };
-        }
-        this.schedulePreview(cx);
-        cx.notify();
-      })
-      .when(isSel, (el) => el.child(div().absolute().left(-5).top(-5).w(p.w + 10).h(p.h + 10)
-        .rounded(shape === "rect" ? 13 : Math.min(p.w, p.h) / 2 + 5).border_1().border_dashed().border_color(t.foreground).opacity(0.55)))
-      .child(this.shapeView(shape, p.w, p.h, look))
-      .child(v_flex().absolute().top(0).left(0).w(p.w).h(p.h).items_center().justify_center().gap(1)
-        .child(div().max_w(inner).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(this.role(n) || "?"))
-        .child(div().max_w(inner).truncate().text_size(10.5).text_color(n.lead ? t.muted : tc).child(n.lead ? "orchestrator" : type.label))
-        .child(div().max_w(inner).truncate().text_size(10).text_color(st === "done" ? t.done : st === "working" ? t.working : st === "blocked" ? t.blocked : t.dim).child(sub)))
-      .when(st === "done", (el) => el.child(badge("✓", t.done)))
-      .when(st === "blocked", (el) => el.child(badge("!", t.blocked)));
-  }
-
-  // Connectors: orchestrator -> step 1, then step N -> step N+1 through one vertical bus between
-  // the columns (fan-in/fan-out, not n x m lines). One paint_path per (color, dash) group.
-  edgesView(g, t) {
-    const lead = this.nodes.find((n) => n.lead);
-    const lp = lead && g.pos.get(lead.id);
-    if (!lp || !g.cols.length) return [];
-    const groups = new Map();
-    const group = (color, dashed) => {
-      const k = `${color}|${dashed}`;
-      if (!groups.has(k)) groups.set(k, { color, dashed, segs: [], heads: [] });
-      return groups.get(k);
-    };
-    const neutral = t.input;
-    const wire = group(neutral, false);
-    const span = g.cols.map(() => [Infinity, -Infinity]);
-    const ext = (c, y) => { span[c][0] = Math.min(span[c][0], y); span[c][1] = Math.max(span[c][1], y); };
-    const lcy = lp.y + lp.h / 2;
-    wire.segs.push([[lp.x + lp.w, lcy], [TRUNK_X, lcy]]);
-    ext(0, lcy);
-    g.cols.forEach((col, c) => {
-      const bx = this.busX(g, c);
-      for (const l of g.lanes) {
-        const ns = l.nodes.filter((n) => n.step === col.step).map((n) => ({ n, p: g.pos.get(n.id) }))
-          .filter((k) => k.p && !k.p.dragging && k.p.lane === l).sort((a, b) => a.p.x - b.p.x);
-        if (!ns.length) continue;
-        const gy = Math.max(l.top + 6, Math.min(...ns.map((k) => k.p.y)) - 12);           // gutter above the cell
-        const by = Math.min(l.top + l.h - 6, Math.max(...ns.map((k) => k.p.y + k.p.h)) + 12); // gutter below
-        ns.forEach(({ n, p }, i) => {
-          const st = this.statusFor(n);
-          const into = group(st === "working" ? t.working : st === "blocked" ? t.blocked : neutral, !!this.typeOf(n.kind).readonly);
-          const cy = p.y + p.h / 2, cx = p.x + p.w / 2;
-          if (i === 0) {
-            into.segs.push([[bx, cy], [p.x - ARROW, cy]]);
-            into.heads.push([[p.x, cy], [p.x - ARROW - 1, cy - ARROW / 1.6], [p.x - ARROW - 1, cy + ARROW / 1.6]]);
-            ext(c, cy);
-          } else {
-            into.segs.push([[bx, gy], [cx, gy], [cx, p.y - ARROW]]);
-            into.heads.push([[cx, p.y], [cx - ARROW / 1.6, p.y - ARROW - 1], [cx + ARROW / 1.6, p.y - ARROW - 1]]);
-            ext(c, gy);
-          }
-          if (c < g.cols.length - 1) {
-            const ox = this.busX(g, c + 1);
-            if (i === ns.length - 1) { wire.segs.push([[p.x + p.w, cy], [ox, cy]]); ext(c + 1, cy); }
-            else { wire.segs.push([[cx, p.y + p.h], [cx, by], [ox, by]]); ext(c + 1, by); }
-          }
-        });
-      }
-    });
-    span.forEach(([a, b], c) => { if (b > a) wire.segs.push([[this.busX(g, c), a], [this.busX(g, c), b]]); });
-    const out = [];
-    const full = (el) => el.absolute().top(0).left(0).size_full();
-    for (const grp of groups.values()) {
-      if (grp.segs.length) {
-        let b = PathBuilder.stroke(1.5);
-        if (grp.dashed) b = b.dash_array([5, 4]);
-        for (const sg of grp.segs) { b = b.move_to(sg[0][0], sg[0][1]); for (const q of sg.slice(1)) b = b.line_to(q[0], q[1]); }
-        out.push(full(window.paint_path(b.build(), grp.color)));
-      }
-      if (grp.heads.length) {
-        let b = PathBuilder.fill();
-        for (const h of grp.heads) b = b.add_polygon(h, true);
-        out.push(full(window.paint_path(b.build(), grp.color)));
-      }
-    }
-    return out;
-  }
-
-  // ---------- view ----------
-  render(cx) {
-    const t = theme();
-    const live = new Map(terminals().map((x) => [x.address, x]));
-    const agentList = agents();
-    const color = (s) => ({ working: t.working, blocked: t.blocked, done: t.done, idle: t.idle })[s] ?? t.dim;
-    const running = this.phase === "running";
-    const starting = this.phase === "starting";
-
-    const button = (id, text, kind, action, disabled = false) => h_flex().id(id).h(30).px(12).items_center().rounded(7).flex_none()
-      .border_1().border_color(kind === "primary" ? t.solid : t.input).bg(kind === "primary" ? t.solid : t.raised)
-      .text_color(kind === "primary" ? t.solid_foreground : kind === "danger" ? t.blocked : t.foreground)
-      .text_size(12.5).font_medium().when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => action(cx)))
-      .when(disabled, (el) => el.opacity(0.45)).child(text);
-    const head = (text) => div().pt(10).pb(4).px(2).text_size(11).text_color(t.dim).child(text);
-
-    // Top bar
-    const top = h_flex().h(50).px(14).gap(10).items_center().border_b_1().border_color(t.border).bg(t.chrome)
-      .child(div().text_size(15).font_semibold().child("Agent team"))
-      .child(Input.new(this.teamInput).w(190).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13))
-      .child(div().flex_1().truncate().text_size(12).text_color(running ? t.done : t.muted)
-        .child(running ? `Running · ${this.nodes.length} agents` : starting ? "Starting…" : "Drag member types onto the lanes, pick folders, press Start"))
-      .child(button("new", "New team", "plain", (cx) => { this.resetCanvas(); this.teamInput.set_value(""); this.mission.set_value(""); this.save(); this.schedulePreview(cx); cx.notify(); }, starting))
-      .child(div().text_size(11).text_color(t.dim).child("Esc"));
-
-    // Palette: member types, running agents, saved teams.
-    const onPlane = new Set(this.nodes.map((n) => n.terminal).filter(Boolean));
-    const palette = v_flex().w(214).flex_none().h_full().bg(t.chrome).border_r_1().border_color(t.border).px(10).pb(10).gap(2).overflow_y_scrollbar()
-      .child(head("Member types · drag onto a lane, click to edit"))
-      .children(this.types.map((ty) => h_flex().id(`type-${ty.name}`).gap(8).px(6).py(5).rounded(7).items_center()
-        .cursor_grab().hover((s) => s.bg(t.hover))
-        .when(this.editing?.orig?.name === ty.name, (el) => el.bg(t.selected))
-        .on_mouse_down("left", (_e, cx) => { this.drag = { kind: "palette", type: ty, x: null, y: null, moved: false }; cx.notify(); })
-        .child(this.mini(ty, t))
-        .child(v_flex().min_w(0).flex_1()
-          .child(div().text_size(12.5).truncate().child(ty.label))
-          .child(div().text_size(10.5).text_color(t.dim).truncate().child(ty.readonly ? `${ty.name} · read-only` : ty.name)))))
-      .child(h_flex().id("new-type").mt(2).h(30).px(8).gap(6).items_center().rounded(7).border_1().border_dashed().border_color(t.input)
-        .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
-        .when(this.editing?.mode === "new", (el) => el.bg(t.selected))
-        .on_click((_e, cx) => { this.openTypeEditor(null, "new"); cx.notify(); }).child("+ New type"))
-      .child(head("Running agents · drag in, or click"))
-      .children(agentList.filter((a) => !onPlane.has(a.address)).map((a) =>
-        h_flex().id(`rail-${a.address}`).gap(8).px(8).py(6).rounded(7).items_center().cursor_grab()
-          .hover((s) => s.bg(t.hover))
-          .on_mouse_down("left", (_e, cx) => { if (!running) { this.drag = { kind: "rail", agent: a, x: null, y: null, moved: false }; cx.notify(); } })
-          .child(div().w(8).h(8).rounded_full().flex_none().bg(color(a.status)))
-          .child(v_flex().min_w(0).flex_1()
-            .child(div().text_size(12.5).truncate().child(a.tab_name || a.title || a.address))
-            .child(div().text_size(11).text_color(t.dim).truncate().child(`${a.space_name} · ${a.address}`)))))
-      .when(this.records.length > 0, (el) => el.child(head("Teams"))
-        .children(this.records.map((r) => h_flex().id(`rec-${r.team}`).gap(8).px(8).py(6).rounded(7).items_center().cursor_pointer()
-          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.openRecord(r, cx); cx.notify(); })
-          .child(div().w(8).h(8).rounded_full().bg(r.members.some((m) => live.has(m.terminal)) ? t.done : t.dim))
-          .child(div().text_size(12.5).flex_1().truncate().child(r.team))
-          .child(div().text_size(11).text_color(t.dim).child(String(r.members.length))))));
-
-    // Canvas: lane bands, connectors, nodes, ghost.
-    const g = this.geom();
-    const layer = [];
-    const dragging = Boolean(this.drag?.moved) && this.drag.x != null;
-    const target = dragging ? this.dropTarget(g, this.drag.x, this.drag.y, this.drag.kind === "node" ? this.drag.id : null) : null;
-    const hoverLane = target?.lane ?? null;
-    const bandW = Math.max(this.plane.width - LANE_X - 10, g.right - LANE_X + 16);
-    // Step headers: number + the first member's type, over each column.
-    g.cols.forEach((c, ci) => {
-      const first = g.lanes.flatMap((l) => l.nodes).find((n) => n.step === c.step);
-      const hot = target && target.insertAfter == null && target.step === c.step;
-      layer.push(h_flex().absolute().left(c.x0).top(TOP).w(c.w).h(HEAD - 6).justify_center().items_center().gap(6)
-        .child(div().w(18).h(18).rounded_full().flex().items_center().justify_center().text_size(10.5).font_bold()
-          .bg(hot ? t.accent : t.raised).text_color(hot ? t.accent_foreground : t.muted).child(String(ci + 1)))
-        .child(div().max_w(c.w - 26).truncate().text_size(11.5).font_semibold().text_color(hot ? t.foreground : t.muted)
-          .child(first ? this.typeOf(first.kind).label : "")));
-    });
-    g.lanes.forEach((l, i) => {
-      const hot = hoverLane === l;
-      layer.push(div().absolute().left(LANE_X).top(l.top).w(bandW).h(l.h).rounded(8)
-        .border_1().border_color(hot ? t.accent : t.border).bg(hot ? t.hover : i % 2 ? t.canvas : t.surface));
-      layer.push(h_flex().absolute().left(LANE_X + 10).top(l.top + l.h - 20).gap(6).items_center()
-        .child(div().text_size(11).font_semibold().text_color(t.muted).child(l.folder ? base(l.folder) : "No folder yet"))
-        .child(div().text_size(10.5).text_color(t.dim).child(l.folder ? short(l.folder) : "drop a member type here")));
-    });
-    if (g.dz.h > 12) {
-      const hot = hoverLane === "new";
-      layer.push(h_flex().absolute().left(LANE_X).top(g.dz.top).w(bandW).h(g.dz.h).rounded(8)
-        .border_1().border_dashed().border_color(hot ? t.accent : t.border).when(hot, (el) => el.bg(t.hover))
-        .justify_center().items_center().text_size(11).text_color(t.dim)
-        .child("Drop here for a member in this tab's folder · pick its folder in the inspector"));
-    }
-    layer.push(...this.edgesView(g, t));
-    if (target?.insertAfter != null) {
-      // A new step goes here: a bar between the columns (or before the first / after the last).
-      const ci = g.cols.findIndex((c) => c.step === target.insertAfter);
-      const bx = target.insertAfter === 0 || ci < 0 ? (g.cols[0]?.x0 ?? LANE_X + 16) - 10 : g.cols[ci].x0 + g.cols[ci].w + COL_GAP / 2;
-      layer.push(div().absolute().left(bx - 2).top(g.lanesTop).w(4).h(g.lanesBottom - g.lanesTop).rounded(2).bg(t.accent));
-      layer.push(div().absolute().left(bx - 36).top(TOP).w(72).h(HEAD - 6).rounded(9).bg(t.accent).text_color(t.accent_foreground)
-        .flex().items_center().justify_center().text_size(10.5).font_semibold().child("+ new step"));
-    }
-    for (const n of this.nodes) { const p = g.pos.get(n.id); if (p) layer.push(this.nodeView(n, p, t, running)); }
-    if (dragging && this.drag.kind === "palette") {
-      const ty = this.drag.type;
-      const shape = ty.shape in SIZES ? ty.shape : "rect";
-      const [w, h] = SIZES[shape];
-      layer.push(div().absolute().left(this.drag.x - w / 2).top(this.drag.y - h / 2).w(w).h(h).opacity(0.75)
-        .child(this.shapeView(shape, w, h, { fill: t.popover, stroke: this.typeColor(ty, t), sw: 2 }))
-        .child(v_flex().absolute().top(0).left(0).w(w).h(h).items_center().justify_center()
-          .child(div().text_size(12).font_semibold().child(ty.label))));
-    }
-    if (dragging && this.drag.kind === "rail") {
-      layer.push(h_flex().absolute().left(this.drag.x - 70).top(this.drag.y - 14).w(140).h(28).px(10).items_center().rounded(8)
-        .bg(t.accent).text_color(t.accent_foreground).text_size(12).opacity(0.9).child(`+ ${this.drag.agent.address}`));
-    }
-    const plane = div().id("plane").relative().flex_1().h_full().overflow_hidden().bg(t.canvas)
-      .on_size_change((size, cx) => { const z = settings()?.zoom || 1; this.plane = { width: size.width / z, height: size.height / z }; cx.notify(); })
-      .on_window_mouse_move((e, cx) => this.planeMove(e, cx))
-      .on_window_mouse_up("left", (e, cx) => { if (this.drag) this.planeUp(e, cx); })
-      .children(layer);
-
-    // Bottom: mission, brief preview, actions.
-    const sel = this.nodes.find((n) => n.id === this.selected);
-    const problems = this.problems();
-    const bottom = h_flex().h(176).flex_none().border_t_1().border_color(t.border).bg(t.chrome).p(12).gap(12)
-      .child(v_flex().flex_1().h_full().gap(6)
-        .child(div().text_size(11.5).text_color(t.dim).child("Mission (goes to the orchestrator)"))
-        .child(Textarea.new(this.mission).flex_1().p(8).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(13)))
-      .child(v_flex().w(420).h_full().gap(6)
-        .child(div().text_size(11.5).text_color(t.dim).truncate().child(sel ? `Brief for ${this.role(sel) || "?"}${sel.terminal ? " · " + sel.terminal : ""}` : "Brief"))
-        .child(div().id("preview").flex_1().p(8).rounded(8).border_1().border_color(t.border).bg(t.background).overflow_y_scrollbar()
-          .text_size(11.5).line_height(1.4).text_color(t.muted).font_family(settings()?.font_family ?? "Menlo")
-          // Only show a brief under the name it belongs to: a pending refresh shows "…" instead.
-          .child(!sel ? "Select a node to see its brief." : this.previewRole === this.role(sel) && this.preview ? this.preview : "…")))
-      .child(v_flex().w(210).h_full().gap(8).justify_end()
-        .child(div().text_size(12).text_color(problems.length && !running ? t.blocked : t.muted).child(this.message || (running ? "" : problems[0] ?? "Ready.")))
-        .when(running, (el) => el
-          .child(Input.new(this.broadcast).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5))
-          .child(h_flex().gap(6).child(button("rebrief", "Re-brief", "plain", (cx) => this.rebrief(cx)))
-            .child(button("disband", "Disband", "danger", (cx) => this.disband(cx)))))
-        .when(!running, (el) => el.child(h_flex().id("start").h(42).justify_center().items_center().rounded(9)
-          .bg(t.done).text_color(t.background).text_size(14).font_semibold()
-          .when(!starting && problems.length === 0, (b) => b.cursor_pointer().hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.start(cx)))
-          .when(starting || problems.length > 0, (b) => b.opacity(0.45))
-          .child(starting ? "Starting…" : "Start team"))));
-
-    return v_flex().id("root").size_full().bg(t.surface).text_color(t.foreground)
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
-      .child(top)
-      .child(h_flex().flex_1().min_h(0).child(palette).child(plane).child(this.inspectorView(sel, t, running)))
-      .child(bottom);
-  }
-
-  // Right column: the selected node, or the type editor while one is open.
-  inspectorView(n, t, running) {
-    if (this.editing) return this.typeEditorView(t);
-    const col = v_flex().id("inspector").w(290).flex_none().h_full().bg(t.chrome).border_l_1().border_color(t.border).p(12).gap(6).overflow_y_scrollbar();
-    if (!n) return col.child(div().text_size(12).text_color(t.dim).child("Select a node on the canvas."));
-    const label = (text) => div().pt(6).text_size(11).text_color(t.dim).child(text);
-    const field = (state) => Input.new(state).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13);
-    const type = n.lead ? null : this.typeOf(n.kind);
-    const changed = (cx) => { this.save(); this.schedulePreview(cx); cx.notify(); };
-
-    col.child(h_flex().gap(8).items_center()
-      .child(type ? this.mini(type, t) : div().w(18).h(18).rounded_full().border_2().border_color(t.foreground))
-      .child(div().flex_1().text_size(14).font_semibold().truncate().child(n.lead ? "Orchestrator" : type.label))
-      .when(!n.lead && !running, (el) => el.child(h_flex().id("rm-node").h(24).px(8).items_center().rounded(6).border_1().border_color(t.border)
-        .text_size(11.5).text_color(t.blocked).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.removeNode(n); changed(cx); }).child("Remove"))));
-
-    col.child(label("Role")).child(field(n.roleInput));
-
-    if (!n.lead) {
-      col.child(label("Type")).child(h_flex().flex_wrap().gap(5).children(this.types.map((ty) => {
-        const on = ty.name === n.kind;
-        return h_flex().id(`pick-${ty.name}`).h(26).pl(2).pr(8).gap(2).items_center().rounded(6).border_1()
-          .border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background).text_size(11.5)
-          .when(!running, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { n.kind = ty.name; changed(cx); }))
-          .child(this.mini(ty, t)).child(ty.label);
-      })));
-      if (type.unknown) col.child(div().text_size(11.5).text_color(t.blocked).child(`Unknown type "${n.kind}": pick one above.`));
-
-      // Step: where this member sits in the pipeline.
-      const total = this.stepCount();
-      const at = (k) => this.nodes.filter((x) => !x.lead && x.step === k && x !== n).map((x) => this.role(x) || "?");
-      const shares = at(n.step).length > 0;
-      const move = (fn) => (_e, cx) => { fn(); this.normalizeSteps(); changed(cx); };
-      const stepBtn = (id, text, ok, fn) => h_flex().id(id).h(26).px(8).items_center().rounded(6).border_1().border_color(t.border)
-        .text_size(11.5).when(ok && !running, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(move(fn)))
-        .when(!ok || running, (el) => el.opacity(0.4)).child(text);
-      col.child(label("Step")).child(h_flex().gap(6).items_center()
-        .child(stepBtn("step-prev", "◀", n.step > 1, () => { n.step -= 1; }))
-        .child(div().px(4).text_size(13).font_semibold().child(`${n.step} of ${total}`))
-        .child(stepBtn("step-next", "▶", n.step < total || shares, () => { n.step += 1; }))
-        .when(shares, (el) => el.child(stepBtn("step-own", "Own step after", true, () => { n.step = this.stepFor({ insertAfter: n.step }, n); }))));
-      const line = (k, list) => h_flex().gap(6).text_size(11.5)
-        .child(div().w(64).flex_none().text_color(t.dim).child(k))
-        .child(div().flex_1().min_w(0).truncate().text_color(list.length ? t.foreground : t.dim).child(list.length ? list.join(", ") : "none"));
-      col.child(line("Before", n.step === 1 ? ["orchestrator"] : at(n.step - 1)))
-        .child(line("Parallel", at(n.step)))
-        .child(line("After", at(n.step + 1)));
-    }
-
-    col.child(label(n.terminal ? "Agent" : "Folder"));
-    if (n.terminal) {
-      col.child(h_flex().gap(6).items_center()
-        .child(h_flex().id(`go-${n.id}`).flex_1().min_w(0).h(30).px(8).items_center().rounded(7).bg(t.raised).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).on_click(() => run("agent.focus", { terminal: n.terminal }))
-          .child(div().truncate().text_size(12).child(`${n.terminal} · ${short(this.liveCwd(n.terminal) ?? "")}`)))
-        .when(!running, (el) => el.child(h_flex().id(`unbind-${n.id}`).h(30).px(8).items_center().rounded(7).border_1().border_color(t.border)
-          .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { n.terminal = null; changed(cx); }).child("×"))));
-    } else {
-      col.child(h_flex().id(`folder-${n.id}`).h(30).px(8).gap(6).items_center().rounded(7).border_1().border_color(n.folder ? t.input : t.blocked)
-        .bg(t.background).when(!running, (el) => el.cursor_pointer().hover((s) => s.border_color(t.accent))
-          .on_click((_e, cx) => { this.menu = this.menu === n.id ? null : n.id; cx.notify(); }))
-        .child(div().flex_1().truncate().text_size(12).text_color(n.folder ? t.foreground : t.blocked).child(n.folder ? short(n.folder) : "Pick a project folder"))
-        .child(div().text_size(10).text_color(t.dim).child(this.menu === n.id ? "▴" : "▾")));
-      if (this.menu === n.id) col.child(this.folderList(n, t));
-    }
-
-    col.child(label("Notes / scope")).child(field(n.notesInput));
-    return col;
   }
 
   folderList(n, t) {
