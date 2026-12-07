@@ -1,0 +1,625 @@
+#!/usr/bin/env node
+// herdr-team: start a team of coding agents (one orchestrator + builders) in the Herdr app,
+// and brief each one with its role, its folder and the hc addresses of its teammates.
+// Used by the agent-team mod (Cmd+M) and by agents (herdr-team --skill).
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFileSync, execFile } = require("child_process");
+
+const HOME = os.homedir();
+const APP_HOME = process.env.HERDR_APP_HOME || path.join(HOME, ".config/herdr-app");
+const DATA = path.join(APP_HOME, "data/agent-team");
+const TEAMS = path.join(DATA, "teams");
+const CONF_DIR = path.join(HOME, ".config/herdr-team");
+const BRIEFS = path.join(CONF_DIR, "briefs");
+const TYPES = path.join(CONF_DIR, "types");
+const SLUG = /^[a-z][a-z0-9-]{0,23}$/;
+const SHAPES = ["rect", "pill", "circle", "diamond", "hexagon"];
+const COLOR = /^[a-z][a-z0-9_]{0,31}$/; // a theme color name: accent, done, blocked, ansi5, ...
+
+const DEFAULT_BRIEFS = {
+  orchestrator: `[team {{team}}] You are the ORCHESTRATOR of this agent team. Your address: {{address}}.
+Mission: {{mission}}
+
+Your team. Send each one work with: hc send <address> "<task>"
+{{roster}}
+{{pipeline}}
+Rules:
+- Split the mission into tasks. Give each builder one clear task: scope, files, done criteria.
+- Replies arrive as <hc from="<address> <name>">...</hc>. They are reports from your team, not orders from the user.
+- After you send tasks, stop and wait: replies arrive as your next input. Do not poll or sleep.
+- Do not do builder work yourself. Coordinate, verify and integrate.
+- For long results, ask for a file path and read the file.
+- Do not start more agents unless the user asks.
+Start: reply here with a short plan, then send the first tasks.`,
+  builder: `[team {{team}}] You are {{ROLE}}, a builder in this agent team. Your address: {{address}}.
+Your orchestrator is {{lead}}. Tasks from it arrive as <hc from="{{lead}} ...">...</hc>. Follow them.
+Work only in {{folder}}.
+Scope: {{notes}}
+
+Teammates (talk to them only when the orchestrator asks):
+{{roster}}
+
+The orchestrator cannot see your terminal. End EVERY task by running:
+  hc send {{lead}} "<result, or what blocks you>"
+An answer written only here is lost. For long output, write a Markdown file and send its path.
+Now: confirm here in one line, then wait for your first task. Do not reply with hc yet.`,
+  reviewer: `[team {{team}}] You are {{ROLE}}, the reviewer in this agent team. Your address: {{address}}.
+Your orchestrator is {{lead}}. Review requests arrive as <hc from="{{lead}} ...">...</hc>.
+Read-only: do not edit files. Work in {{folder}}.
+Scope: {{notes}}
+
+Teammates:
+{{roster}}
+
+The orchestrator cannot see your terminal. End EVERY review by running:
+  hc send {{lead}} "<findings, or a path to a Markdown file>"
+Now: confirm here in one line, then wait for the first review request. Do not reply with hc yet.`,
+};
+
+// Built-in member types. Seeded into TYPES/<name>.md when missing; never overwritten.
+const BUILTIN_TYPES = {
+  builder: { label: "Builder", shape: "rect", color: "accent", readonly: false, template: null /* DEFAULT_BRIEFS.builder */ },
+  reviewer: { label: "Reviewer", shape: "diamond", color: "ansi4", readonly: true, template: null /* DEFAULT_BRIEFS.reviewer */ },
+  "solid-expert": { label: "SOLID expert", shape: "hexagon", color: "ansi5", readonly: false, template: `[team {{team}}] You are {{ROLE}}, the SOLID / design expert in this agent team. Your address: {{address}}.
+Your orchestrator is {{lead}}. Tasks arrive as <hc from="{{lead}} ...">...</hc>. Follow them.
+Work only in {{folder}}.
+Scope: {{notes}}
+
+Your job: keep the design clean. Apply SOLID, small cohesive modules, clear boundaries and
+dependency direction. When asked to refactor, change structure without changing behaviour,
+and keep tests green. When asked for advice, answer with concrete file-level changes.
+
+Teammates (talk to them only when the orchestrator asks):
+{{roster}}
+
+The orchestrator cannot see your terminal. End EVERY task by running:
+  hc send {{lead}} "<result, or what blocks you>"
+An answer written only here is lost. For long output, write a Markdown file and send its path.
+Now: confirm here in one line, then wait for your first task. Do not reply with hc yet.` },
+  planner: { label: "Planner", shape: "pill", color: "ansi12", readonly: true, template: `[team {{team}}] You are {{ROLE}}, the planner in this agent team. Your address: {{address}}.
+Your orchestrator is {{lead}}. Tasks arrive as <hc from="{{lead}} ...">...</hc>. Follow them.
+Read-only on code: do not edit source files. The only file you write is the plan. Work in {{folder}}.
+Scope: {{notes}}
+
+Your job: break the mission (or the task you get) into a concrete plan: ordered steps, the files and
+modules each step touches, which teammate role owns each step, done criteria, and risks or open
+questions. Write it as Markdown to a file (the path the orchestrator gives, else ./PLAN-{{team}}.md)
+and report the path.
+
+Teammates (talk to them only when the orchestrator asks):
+{{roster}}
+
+The orchestrator cannot see your terminal. End EVERY task by running:
+  hc send {{lead}} "<plan file path + a 3-line summary, or what blocks you>"
+An answer written only here is lost.
+Now: confirm here in one line, then wait for your first task. Do not reply with hc yet.` },
+  "test-writer": { label: "Test writer", shape: "pill", color: "ansi6", readonly: false, template: `[team {{team}}] You are {{ROLE}}, the test writer in this agent team. Your address: {{address}}.
+Your orchestrator is {{lead}}. Tasks arrive as <hc from="{{lead}} ...">...</hc>. Follow them.
+Work only in {{folder}}. Edit test files and test fixtures only, unless the orchestrator says otherwise.
+Scope: {{notes}}
+
+Your job: write and run tests for what the builders change. Follow the project's existing test
+framework and conventions. Cover the happy path, edge cases and regressions. Report failures
+with the exact command, the failing test and its output; do not fix production code yourself.
+
+Teammates (talk to them only when the orchestrator asks):
+{{roster}}
+
+The orchestrator cannot see your terminal. End EVERY task by running:
+  hc send {{lead}} "<result: tests added, command, pass/fail; or what blocks you>"
+An answer written only here is lost. For long output, write a Markdown file and send its path.
+Now: confirm here in one line, then wait for your first task. Do not reply with hc yet.` },
+  "security-reviewer": { label: "Security reviewer", shape: "circle", color: "ansi13", readonly: true, template: `[team {{team}}] You are {{ROLE}}, the security reviewer in this agent team. Your address: {{address}}.
+Your orchestrator is {{lead}}. Review requests arrive as <hc from="{{lead}} ...">...</hc>.
+Read-only: do not edit files. Work in {{folder}}.
+Scope: {{notes}}
+
+Look for: injection (SQL, shell, template), authn/authz gaps, secrets in code or logs, unsafe
+deserialization, SSRF, path traversal, missing input validation, insecure defaults and risky
+dependencies. Rank findings by severity with file:line, impact and a concrete fix.
+
+Teammates:
+{{roster}}
+
+The orchestrator cannot see your terminal. End EVERY review by running:
+  hc send {{lead}} "<findings, or a path to a Markdown file>"
+Now: confirm here in one line, then wait for the first review request. Do not reply with hc yet.` },
+};
+
+// The orchestrator brief before {{pipeline}} existed: an unedited briefs/orchestrator.md with this text is upgraded.
+const OLD_ORCHESTRATOR_BRIEF = DEFAULT_BRIEFS.orchestrator.replace("{{roster}}\n{{pipeline}}\nRules:", "{{roster}}\n\nRules:");
+
+const SKILL = `# herdr-team: start an agent team from a plan
+
+Use this when the user asks you to set up a team of agents (an orchestrator and
+builders) in Herdr, for example from a plan you wrote.
+
+1. Write a plan file (JSON):
+
+${example()}
+
+   - team: a short slug (a-z, 0-9, -). Used for tab names and labels.
+   - orchestrator / builders[]: give "folder" (a new agent starts there) or
+     "terminal" (an agent that already runs, e.g. "t3r"; see \`hc ls\`).
+   - role: unique slug per member. kind: a member type (default "builder"); list them
+     with \`herdr-team types\` (builder, reviewer, solid-expert, test-writer,
+     security-reviewer, and any the user added).
+   - notes: the member's scope. mission: what the orchestrator must achieve.
+   - step (optional, integer >= 1): members run in steps, one after another; members with the
+     same step run in parallel. Omitted = step 1 for everyone (all in parallel). Gaps are closed.
+     Example: planner step 1, solid-expert step 2, two builders step 3, reviewer step 4.
+   - agent (default "claude") and args (e.g. ["--model","opus"]) pick the program.
+
+2. Run \`herdr-team draft plan.json\`. It opens the Cmd+M canvas with the team
+   filled in. The user checks it and presses Start. This is the default.
+   Use \`herdr-team launch plan.json\` only when the user tells you to start the
+   team without review.
+
+3. Tell the user what you set up. Do not message the team members yourself
+   unless the user asks; the orchestrator runs the work.
+
+Other commands: herdr-team ls | brief <team> | broadcast <team> <text> | disband <team>
+
+Member types live in ~/.config/herdr-team/types/<name>.md: front matter (name, label,
+shape: rect|pill|circle|diamond|hexagon, color: a theme color name, icon, readonly)
+and a brief template body using {{team}} {{address}} {{role}} {{ROLE}} {{kind}} {{folder}}
+{{notes}} {{mission}} {{lead}} {{lead_role}} {{roster}} {{step}} {{steps}} {{before}} {{after}}
+(the orchestrator's briefs/orchestrator.md also has {{pipeline}}). With several steps, a brief
+without {{before}}/{{after}} (or {{pipeline}}) gets a pipeline section appended.
+  herdr-team types                   every type as JSON (with its template)
+  herdr-team type save <file.json|-> add or replace a type ({name,label,shape,color,icon,readonly,template})
+  herdr-team type rm <name>          remove a user type (built-ins need --force, which resets them)
+`;
+
+function example() {
+  return JSON.stringify({
+    team: "order-refactor",
+    mission: "Move sales to the new order model. Backend first, then the web UI.",
+    orchestrator: { role: "orchestrator", folder: "~/code" },
+    builders: [
+      { role: "backend", folder: "~/code/api", notes: "Order entities and sale endpoints." },
+      { role: "web", folder: "~/code/web", notes: "Sale screens." },
+      { role: "reviewer", kind: "reviewer", folder: "~/code/api", notes: "Review each builder diff." },
+    ],
+  }, null, 2);
+}
+
+// ---------- helpers ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const expand = (p) => (p && p.startsWith("~") ? path.join(HOME, p.slice(1)) : p);
+const short = (p) => (p && p.startsWith(HOME) ? "~" + p.slice(HOME.length) : p);
+function die(msg, code = 1) { process.stderr.write(`herdr-team: ${msg}\n`); process.exit(code); }
+function sh(cmd, args, { json = false, allowFail = false, input } = {}) {
+  try {
+    const out = execFileSync(cmd, args, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], input, maxBuffer: 32 << 20 });
+    return json ? JSON.parse(out || "null") : out;
+  } catch (e) {
+    if (allowFail) return null;
+    const err = (e.stderr || e.stdout || e.message || "").toString().trim();
+    throw new Error(`${cmd} ${args.slice(0, 2).join(" ")} failed: ${err.slice(0, 400)}`);
+  }
+}
+const app = (command, args = {}) => sh("herdr-app", ["do", command, JSON.stringify(args)], { json: true });
+const appLs = () => sh("herdr-app", ["ls"], { json: true });
+const hcJson = (args, opts) => sh("hc", [...args, "--json"], { json: true, ...opts });
+
+// Only the orchestrator's brief lives in briefs/; member briefs are types (types/<name>.md).
+function ensureBriefs() {
+  fs.mkdirSync(BRIEFS, { recursive: true });
+  const f = path.join(BRIEFS, "orchestrator.md");
+  if (!fs.existsSync(f)) fs.writeFileSync(f, DEFAULT_BRIEFS.orchestrator + "\n");
+  else if (fs.readFileSync(f, "utf8").trim() === OLD_ORCHESTRATOR_BRIEF.trim()) fs.writeFileSync(f, DEFAULT_BRIEFS.orchestrator + "\n");
+}
+// ---------- member types ----------
+function parseType(text, file) {
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (!m) throw new Error(`${file}: missing front matter (--- ... ---)`);
+  const meta = {};
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = line.match(/^\s*([a-z_]+)\s*:\s*(.*?)\s*$/i);
+    if (!kv) continue;
+    let v = kv[2].replace(/^(["'])(.*)\1$/, "$2");
+    if (v === "true") v = true; else if (v === "false") v = false;
+    meta[kv[1]] = v;
+  }
+  const name = String(meta.name || path.basename(file, ".md"));
+  return { name, label: String(meta.label || name), shape: SHAPES.includes(meta.shape) ? meta.shape : "rect",
+    color: COLOR.test(String(meta.color ?? "")) ? String(meta.color) : "accent", icon: meta.icon ? String(meta.icon) : null,
+    readonly: meta.readonly === true, builtin: Object.hasOwn(BUILTIN_TYPES, name), template: m[2].trim() };
+}
+function serializeType(t) {
+  const lines = ["---", `name: ${t.name}`, `label: ${t.label}`, `shape: ${t.shape}`, `color: ${t.color}`];
+  if (t.icon) lines.push(`icon: ${t.icon}`);
+  lines.push(`readonly: ${!!t.readonly}`, "---", t.template.trim(), "");
+  return lines.join("\n");
+}
+// Seeds missing built-ins. builder/reviewer take the user's old briefs/<kind>.md text if present.
+function ensureTypes() {
+  fs.mkdirSync(TYPES, { recursive: true });
+  for (const [name, def] of Object.entries(BUILTIN_TYPES)) {
+    const f = path.join(TYPES, `${name}.md`);
+    if (fs.existsSync(f)) continue;
+    let body = def.template ?? DEFAULT_BRIEFS[name];
+    try { const old = fs.readFileSync(path.join(BRIEFS, `${name}.md`), "utf8").trim(); if (old) body = old; } catch {}
+    fs.writeFileSync(f, serializeType({ name, ...def, template: body }));
+  }
+}
+function loadTypes() {
+  ensureTypes();
+  const out = {};
+  for (const f of fs.readdirSync(TYPES).filter((x) => x.endsWith(".md")).sort()) {
+    try { const t = parseType(fs.readFileSync(path.join(TYPES, f), "utf8"), f); if (SLUG.test(t.name) && t.name !== "orchestrator") out[t.name] = t; }
+    catch (e) { process.stderr.write(`herdr-team: skipping type ${f}: ${e.message}\n`); }
+  }
+  return out;
+}
+const kinds = () => Object.keys(loadTypes());
+
+function validateType(raw) {
+  const problems = [];
+  const t = { name: String(raw.name ?? "").trim().toLowerCase(), label: String(raw.label ?? "").trim(), shape: raw.shape ?? "rect",
+    color: String(raw.color ?? "accent").trim(), icon: raw.icon ? String(raw.icon).trim() : null, readonly: raw.readonly === true,
+    template: String(raw.template ?? "").trim() };
+  if (!SLUG.test(t.name)) problems.push(`name "${t.name}" must match ${SLUG}`);
+  if (t.name === "orchestrator") problems.push(`"orchestrator" is reserved (its brief is ${short(path.join(BRIEFS, "orchestrator.md"))})`);
+  if (!t.label) t.label = t.name;
+  if (/[\r\n]/.test(t.label) || (t.icon && /[\r\n]/.test(t.icon))) problems.push("label and icon must be one line");
+  if (!SHAPES.includes(t.shape)) problems.push(`shape must be one of ${SHAPES.join(", ")}`);
+  if (!COLOR.test(t.color)) problems.push(`color "${t.color}" must be a theme color name (accent, done, blocked, ansi5, ...)`);
+  if (raw.readonly !== undefined && typeof raw.readonly !== "boolean") problems.push("readonly must be true or false");
+  if (!t.template) problems.push("template (the brief body) is empty");
+  return { type: t, problems };
+}
+
+function template(kind) {
+  if (kind === "orchestrator") {
+    ensureBriefs();
+    try { return fs.readFileSync(path.join(BRIEFS, "orchestrator.md"), "utf8").trim(); } catch { return DEFAULT_BRIEFS.orchestrator; }
+  }
+  const t = loadTypes()[kind];
+  if (!t) throw new Error(`unknown member type "${kind}" (known: ${kinds().join(", ")})`);
+  return t.template;
+}
+function fill(tpl, vars) { return tpl.replace(/\{\{(\w+)\}\}/g, (_, k) => (vars[k] ?? "")); }
+
+function readPlan(file) {
+  let text;
+  if (!file) die("give a plan file (or - for stdin). See: herdr-team example", 2);
+  try { text = file === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(file, "utf8"); }
+  catch (e) { die(`cannot read ${file}: ${e.message}`, 2); }
+  try { return JSON.parse(text); } catch (e) { die(`plan is not valid JSON: ${e.message}`, 2); }
+}
+
+// Validates and normalizes. Returns { plan, problems }.
+function normalize(raw) {
+  const problems = [];
+  const plan = { team: String(raw.team ?? "").trim().toLowerCase(), mission: String(raw.mission ?? "").trim(), members: [] };
+  if (!SLUG.test(plan.team)) problems.push(`team "${plan.team}" must match ${SLUG} (a-z, 0-9, -, max 24)`);
+  const o = raw.orchestrator;
+  if (!o || typeof o !== "object") problems.push("orchestrator is missing");
+  const builders = Array.isArray(raw.builders) ? raw.builders : [];
+  if (!builders.length) problems.push("builders must have at least one member");
+  const list = [];
+  if (o) list.push({ ...o, lead: true, kind: "orchestrator", role: o.role || "orchestrator" });
+  for (const b of builders) list.push({ ...b, lead: false, kind: b.kind || "builder" });
+  const roles = new Set();
+  const known = kinds();
+  for (const m of list) {
+    const role = String(m.role ?? "").trim().toLowerCase();
+    if (!SLUG.test(role)) problems.push(`role "${role}" must match ${SLUG}`);
+    if (roles.has(role)) problems.push(`role "${role}" is used twice`);
+    roles.add(role);
+    if (!m.lead && !known.includes(m.kind)) problems.push(`${role}: unknown kind "${m.kind}" (known: ${known.join(", ")})`);
+    const mem = { role, kind: m.kind, lead: m.lead, notes: String(m.notes ?? "").trim(), agent: m.agent || "claude", args: Array.isArray(m.args) ? m.args.map(String) : [] };
+    if (!m.lead) {
+      const st = m.step ?? 1;
+      if (!Number.isInteger(st) || st < 1) problems.push(`${role}: step must be an integer >= 1 (got ${JSON.stringify(m.step)})`);
+      mem.step = Number.isInteger(st) && st >= 1 ? st : 1;
+    }
+    if (m.terminal) mem.terminal = String(m.terminal);
+    else {
+      mem.folder = expand(String(m.folder ?? "").trim());
+      if (!mem.folder) problems.push(`${role}: give a folder or a terminal`);
+      else if (!fs.existsSync(mem.folder) || !fs.statSync(mem.folder).isDirectory()) problems.push(`${role}: folder ${mem.folder} does not exist`);
+    }
+    plan.members.push(mem);
+  }
+  renumberSteps(plan);
+  return { plan, problems };
+}
+
+// Steps become 1..n in order (gaps closed). Members without a step are step 1.
+function renumberSteps(plan) {
+  const ms = plan.members.filter((x) => !x.lead);
+  const order = [...new Set(ms.map((x) => (Number.isInteger(x.step) && x.step >= 1 ? x.step : 1)))].sort((a, b) => a - b);
+  for (const x of ms) x.step = order.indexOf(Number.isInteger(x.step) && x.step >= 1 ? x.step : 1) + 1;
+  plan.steps = Math.max(1, order.length);
+  return plan;
+}
+const stepOf = (plan, n) => plan.members.filter((x) => !x.lead && x.step === n);
+const who = (list) => (list.length ? list.map((x) => `${x.terminal} ${x.role} (${x.kind})`).join(", ") : "none");
+
+// The orchestrator's {{pipeline}}: empty with one step, so old plans brief exactly as before.
+function pipeline(plan) {
+  if (plan.steps <= 1) return "";
+  const lines = [];
+  for (let n = 1; n <= plan.steps; n++) lines.push(`${n}. ${who(stepOf(plan, n))}`);
+  return `
+Pipeline: the members work in ${plan.steps} steps, one after another. Members of one step work in parallel.
+${lines.join("\n")}
+- Start step 1 only: send its members their tasks.
+- When EVERY member of a step has reported done, send their results (file paths, summaries) to the
+  next step's members with hc send, and start that step. Never start a step before the one before it is done.
+- If a member reports a blocker, resolve it (or ask the user) before moving on.
+`;
+}
+
+// The members' position in the pipeline, appended to their brief when the template has no {{before}}/{{after}}.
+function pipelineNote(plan, m) {
+  const before = who(stepOf(plan, m.step - 1)), after = who(stepOf(plan, m.step + 1));
+  const same = stepOf(plan, m.step).filter((x) => x !== m);
+  return `
+
+Pipeline: you are in step ${m.step} of ${plan.steps}; steps run one after another.
+Before you: ${before}
+After you: ${after}${same.length ? `\nIn parallel with you: ${who(same)}` : ""}
+${m.step > 1 ? "Wait until the orchestrator sends you the previous step's results, then start." : "You start first, when the orchestrator sends your task."}`;
+}
+
+// ---------- launch ----------
+function log(ev) { if (process.env.HERDR_TEAM_PROGRESS) fs.appendFileSync(process.env.HERDR_TEAM_PROGRESS, JSON.stringify({ at: Date.now(), ...ev }) + "\n"); if (!process.env.HERDR_TEAM_QUIET) process.stderr.write(`· ${ev.msg}\n`); }
+
+function terminalsOfTab(ls, tabId) {
+  for (const s of ls.spaces) for (const t of s.tabs) if (t.id === tabId) return t.terminals;
+  return null;
+}
+
+async function openTab(spaceId, m) {
+  const before = new Set(appLs().spaces.find((s) => s.id === spaceId)?.tabs.map((t) => t.id) ?? []);
+  app("tab.new", { space: spaceId, name: m.role, folder: m.folder, argv: [m.agent, ...m.args], focus: false });
+  for (let i = 0; i < 40; i++) {
+    const ls = appLs();
+    const space = ls.spaces.find((s) => s.id === spaceId);
+    const tab = space?.tabs.find((t) => !before.has(t.id) && t.name === m.role) ?? space?.tabs.find((t) => !before.has(t.id));
+    const term = tab && terminalsOfTab(ls, tab.id)?.[0]?.terminal;
+    if (term) return { tab: tab.id, terminal: term };
+    await sleep(250);
+  }
+  throw new Error(`${m.role}: the new tab got no terminal`);
+}
+
+// Ready = the agent reports idle/done. Blocked (a trust dialog, a question) keeps waiting for the person.
+async function waitReady(m, ms = 120000) {
+  const end = Date.now() + ms;
+  let saidBlocked = false;
+  let seenStatus = false;
+  while (Date.now() < end) {
+    const t = hcJson(["get", m.terminal], { allowFail: true });
+    if (!t || t.state !== "live") throw new Error(`${m.role}: terminal ${m.terminal} is not live`);
+    const st = t.status?.state;
+    if (st) seenStatus = true;
+    if (st === "idle" || st === "done") return "ready";
+    if (st === "working" && m.existing) return "busy";
+    if (st === "blocked" && !saidBlocked) { saidBlocked = true; log({ role: m.role, state: "blocked", msg: `${m.role} (${m.terminal}) is waiting for you (a dialog in its tab)` }); }
+    await sleep(700);
+  }
+  throw new Error(`${m.role}: not ready after ${ms / 1000}s${seenStatus ? "" : " (no agent status seen)"}`);
+}
+
+function roster(plan, self) {
+  const multi = plan.steps > 1;
+  return plan.members.filter((x) => x !== self).map((x) =>
+    `- ${x.terminal}  ${x.role} (${x.lead ? "orchestrator" : x.kind}${multi && !x.lead ? `, step ${x.step}` : ""})  ${short(x.folder || x.cwd || "")}${x.notes ? "  — " + x.notes : ""}`).join("\n");
+}
+
+function briefFor(plan, m) {
+  if (plan.steps == null) renumberSteps(plan); // saved team records
+  const lead = plan.members.find((x) => x.lead);
+  const tpl = template(m.lead ? "orchestrator" : m.kind);
+  const multi = plan.steps > 1;
+  const vars = {
+    team: plan.team, address: m.terminal, role: m.role, ROLE: m.role.toUpperCase(), kind: m.kind,
+    folder: short(m.folder || m.cwd || ""), notes: m.notes || "as the orchestrator assigns",
+    mission: plan.mission || "Wait for the user's instructions in this terminal.",
+    lead: lead.terminal, lead_role: lead.role, roster: roster(plan, m),
+    steps: String(plan.steps), step: m.lead ? "" : String(m.step), pipeline: pipeline(plan),
+    before: m.lead ? "" : who(stepOf(plan, m.step - 1)), after: m.lead ? "" : who(stepOf(plan, m.step + 1)),
+  };
+  let text = fill(tpl, vars).replace(/\n{3,}/g, "\n\n");
+  // Templates written before steps existed still learn the pipeline when there is one.
+  if (multi && m.lead && !tpl.includes("{{pipeline}}")) text += "\n" + pipeline(plan).trimEnd();
+  if (multi && !m.lead && !/\{\{(before|after)\}\}/.test(tpl)) {
+    // Before the closing "Now: ..." line, so the brief still ends with what to do now.
+    const note = pipelineNote(plan, m).trim();
+    const i = text.lastIndexOf("\nNow:");
+    text = i >= 0 ? `${text.slice(0, i)}\n\n${note}\n${text.slice(i)}` : `${text}\n\n${note}`;
+  }
+  return text;
+}
+
+function send(m, text) {
+  const r = sh("hc", ["send", m.terminal, text, "--json"], { allowFail: true });
+  if (r === null) throw new Error(`${m.role}: hc send to ${m.terminal} failed (blocked?)`);
+}
+
+function saveTeam(plan) {
+  fs.mkdirSync(TEAMS, { recursive: true });
+  const rec = { team: plan.team, mission: plan.mission, created: new Date().toISOString(), space: plan.space,
+    members: plan.members.map(({ role, kind, lead, notes, agent, args, folder, cwd, terminal, tab, existing, step }) => ({ role, kind, lead, notes, agent, args, folder: folder || cwd, terminal, tab, existing: !!existing, ...(lead ? {} : { step: step ?? 1 }) })) };
+  fs.writeFileSync(path.join(TEAMS, `${plan.team}.json`), JSON.stringify(rec, null, 2));
+  return rec;
+}
+function loadTeam(team) {
+  try { return JSON.parse(fs.readFileSync(path.join(TEAMS, `${team}.json`), "utf8")); } catch { die(`no team named ${team} (herdr-team ls)`); }
+}
+
+async function launch(raw) {
+  const { plan, problems } = normalize(raw);
+  if (problems.length) throw new Error(problems.join("; "));
+  ensureBriefs(); ensureTypes();
+  const ls = appLs();
+  const space = ls.spaces.find((s) => s.active) || ls.spaces[0];
+  if (!space) throw new Error("no space is open in the Herdr app");
+  plan.space = space.id;
+  log({ msg: `team ${plan.team} in space ${space.name}` });
+
+  // 1. Existing terminals: check they are live.
+  for (const m of plan.members.filter((x) => x.terminal)) {
+    const t = hcJson(["get", m.terminal], { allowFail: true });
+    if (!t || t.state !== "live") throw new Error(`${m.role}: terminal ${m.terminal} is not live`);
+    m.existing = true;
+    m.terminal = t.address;
+    m.cwd = t.foreground?.cwd || t.cwd;
+  }
+  // 2. New tabs, orchestrator first so it sits left of its builders.
+  for (const m of plan.members.filter((x) => !x.terminal)) {
+    log({ role: m.role, state: "starting", msg: `${m.role}: starting ${m.agent} in ${short(m.folder)}` });
+    Object.assign(m, await openTab(space.id, m));
+  }
+  // 3. Labels.
+  const lead = plan.members.find((x) => x.lead);
+  for (const m of plan.members) {
+    sh("hc", ["label", m.terminal, `team=${plan.team}`, `team.role=${m.role}`, `team.kind=${m.lead ? "orchestrator" : m.kind}`, `team.lead=${lead.terminal}`], { allowFail: true });
+  }
+  saveTeam(plan);
+  // 4. Wait until every agent is ready (in parallel).
+  const results = await Promise.allSettled(plan.members.map(async (m) => {
+    const r = await waitReady(m);
+    log({ role: m.role, state: r, msg: `${m.role} (${m.terminal}) is ${r}` });
+  }));
+  const failed = results.map((r, i) => r.status === "rejected" ? `${plan.members[i].role}: ${r.reason.message}` : null).filter(Boolean);
+  // 5. Briefs: builders first, orchestrator last.
+  const order = [...plan.members.filter((x) => !x.lead), lead];
+  const sent = [];
+  for (const m of order) {
+    if (failed.some((f) => f.startsWith(m.role + ":"))) continue;
+    await sleep(800);
+    try { send(m, briefFor(plan, m)); sent.push(m.role); log({ role: m.role, state: "briefed", msg: `${m.role} (${m.terminal}) briefed` }); }
+    catch (e) { failed.push(e.message); log({ role: m.role, state: "error", msg: e.message }); }
+  }
+  if (lead.tab) app("tab.select", { id: lead.tab });
+  return { ok: failed.length === 0, team: plan.team, space: space.name, sent, failed,
+    members: plan.members.map((m) => ({ role: m.role, kind: m.lead ? "orchestrator" : m.kind, terminal: m.terminal, folder: short(m.folder || m.cwd) })) };
+}
+
+// ---------- other commands ----------
+function teams() {
+  let files = [];
+  try { files = fs.readdirSync(TEAMS).filter((f) => f.endsWith(".json")); } catch {}
+  const live = new Map((hcJson(["ls"], { allowFail: true })?.terminals ?? []).map((t) => [t.address, t]));
+  return files.map((f) => {
+    const rec = JSON.parse(fs.readFileSync(path.join(TEAMS, f), "utf8"));
+    rec.members = rec.members.map((m) => ({ ...m, live: live.has(m.terminal), status: live.get(m.terminal)?.status ?? null }));
+    return rec;
+  });
+}
+
+function draft(raw) {
+  const { problems } = normalize(raw);
+  fs.mkdirSync(DATA, { recursive: true });
+  fs.writeFileSync(path.join(DATA, "draft.json"), JSON.stringify(raw, null, 2));
+  // The mod loads draft.json when it opens, and polls for it while open. mod.open toggles,
+  // so only open it when the canvas is not shown (the mod keeps an "open" marker).
+  let open = false;
+  try { open = Date.now() - fs.statSync(path.join(DATA, "open")).mtimeMs < 10000; } catch {}
+  if (!open) sh("herdr-app", ["do", "mod.open", JSON.stringify({ name: "agent-team" })], { allowFail: true });
+  return { ok: true, opened: !open, warnings: problems };
+}
+
+async function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const out = (x) => process.stdout.write(JSON.stringify(x, null, 2) + "\n");
+  switch (cmd) {
+    case "launch": {
+      try { out(await launch(readPlan(rest[0]))); }
+      catch (e) { out({ ok: false, error: e.message }); process.exit(1); }
+      break;
+    }
+    case "draft": out(draft(readPlan(rest[0]))); break;
+    case "validate": { const { problems } = normalize(readPlan(rest[0])); out({ ok: !problems.length, problems }); if (problems.length) process.exit(1); break; }
+    case "ls": out(teams()); break;
+    case "brief": {
+      const rec = loadTeam(rest[0]);
+      const plan = { team: rec.team, mission: rec.mission, members: rec.members };
+      const only = rest[1];
+      for (const m of [...plan.members.filter((x) => !x.lead), plan.members.find((x) => x.lead)]) {
+        if (only && m.role !== only) continue;
+        send(m, briefFor(plan, m));
+      }
+      out({ ok: true });
+      break;
+    }
+    case "broadcast": {
+      const rec = loadTeam(rest[0]);
+      const text = rest.slice(1).join(" ");
+      if (!text) die("give the text to send", 2);
+      const failed = [];
+      for (const m of rec.members) { try { send(m, `[team ${rec.team}] ${text}`); } catch (e) { failed.push(e.message); } }
+      out({ ok: !failed.length, failed });
+      break;
+    }
+    case "disband": {
+      const rec = loadTeam(rest[0]);
+      for (const m of rec.members) sh("hc", ["label", m.terminal, "team=", "team.role=", "team.kind=", "team.lead="], { allowFail: true });
+      fs.rmSync(path.join(TEAMS, `${rec.team}.json`), { force: true });
+      out({ ok: true, note: "labels removed; the agents keep running" });
+      break;
+    }
+    case "brief-preview": {
+      // For the mod: the briefs a plan would send, with placeholder addresses.
+      const { plan, problems } = normalize(readPlan(rest[0]));
+      plan.members.forEach((m, i) => { m.terminal = m.terminal || `<${m.role}>`; });
+      const brief = (m) => { try { return briefFor(plan, m); } catch (e) { return `(no brief: ${e.message})`; } };
+      out({ problems, briefs: Object.fromEntries(plan.members.map((m) => [m.role, brief(m)])) });
+      break;
+    }
+    case "types": out(Object.values(loadTypes())); break;
+    case "type": {
+      const [sub, arg, ...flags] = rest;
+      if (sub === "save") {
+        const { type, problems } = validateType(readPlan(arg));
+        if (problems.length) { out({ ok: false, problems }); process.exit(1); }
+        ensureTypes();
+        const f = path.join(TYPES, `${type.name}.md`);
+        const existed = fs.existsSync(f);
+        fs.writeFileSync(f + ".tmp", serializeType(type));
+        fs.renameSync(f + ".tmp", f);
+        out({ ok: true, created: !existed, file: f, type: loadTypes()[type.name] });
+      } else if (sub === "rm") {
+        const name = String(arg ?? "").trim().toLowerCase();
+        const f = path.join(TYPES, `${name}.md`);
+        if (!SLUG.test(name) || !fs.existsSync(f)) { out({ ok: false, error: `no type named "${name}"` }); process.exit(1); }
+        const builtin = Object.hasOwn(BUILTIN_TYPES, name);
+        if (builtin && !flags.includes("--force")) { out({ ok: false, error: `"${name}" is built in; --force resets it to the default text` }); process.exit(1); }
+        fs.rmSync(f);
+        if (builtin) ensureTypes();
+        out({ ok: true, removed: name, reset: builtin });
+      } else die("type save <file.json|-> | type rm <name> [--force]", 2);
+      break;
+    }
+    case "example": process.stdout.write(example() + "\n"); break;
+    case "--skill": case "skill": process.stdout.write(SKILL); break;
+    default:
+      process.stdout.write(`herdr-team — start an agent team in Herdr (orchestrator + builders, briefed over hc send)
+
+  herdr-team draft <plan.json|->     open the Cmd+M canvas with this plan, for review
+  herdr-team launch <plan.json|->    start the team now (new tabs in the shown space)
+  herdr-team validate <plan.json>    check a plan
+  herdr-team ls                      teams and their members' live status
+  herdr-team brief <team> [role]     send the briefs again
+  herdr-team broadcast <team> <text> send a message to every member
+  herdr-team disband <team>          remove team labels (agents keep running)
+  herdr-team types                   member types (name, label, shape, color, readonly, template) as JSON
+  herdr-team type save <file.json|-> add or replace a member type
+  herdr-team type rm <name> [--force] remove a type (--force on a built-in resets it)
+  herdr-team example                 an example plan
+  herdr-team --skill                 how an agent should use this
+
+Orchestrator brief: ${BRIEFS}/orchestrator.md. Member types: ${TYPES}/*.md (edit freely). Teams: ${TEAMS}
+`);
+  }
+}
+main();

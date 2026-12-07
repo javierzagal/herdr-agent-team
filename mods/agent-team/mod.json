@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Agent team",
+  "overlay": { "width": 1400, "height": 860 },
+  "palette": [
+    { "title": "Agent team", "command": "mod.open", "args": { "name": "agent-team" }, "words": "agents team orchestrator builders orchestrate setup start" }
+  ]
+}
